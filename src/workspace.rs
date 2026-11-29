@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
     AnyView, App, Context, Div, Entity, EntityId, FocusHandle, Hsla, Focusable, KeyDownEvent, ModifiersChangedEvent,
@@ -35,6 +36,7 @@ actions!(
         FloatFocused,
         CloseWorkspace,
         NewWorkspace,
+        TempWorkspace,
         NextWorkspace,
         PrevWorkspace,
     ]
@@ -123,15 +125,22 @@ struct Project {
     /// Saved layout not started yet: panes only spawn once the workspace is
     /// first opened. Until then `tabs` is empty.
     pending: Option<SavedWorkspace>,
+    /// The temporary workspace (Alt+Shift+T): killed on the next switch to
+    /// another workspace, never saved, and always the last in the list.
+    temporary: bool,
 }
 
 impl Project {
     fn name(&self) -> String {
-        if self.dup > 1 {
+        let mut name = if self.dup > 1 {
             format!("{} {}", self.base, self.dup)
         } else {
             self.base.clone()
+        };
+        if self.temporary {
+            name.push_str(" (temporary)");
         }
+        name
     }
 }
 
@@ -179,6 +188,9 @@ struct NewWorkspaceModal {
 pub struct Workspace {
     projects: Vec<Project>,
     active: usize,
+    /// The workspace the temporary one returns to: whatever was open when it
+    /// was spawned. `None` while no temporary workspace exists.
+    temp_return: Option<usize>,
     switcher: Option<Switcher>,
     new_workspace: Option<NewWorkspaceModal>,
     confirm_close: Option<ConfirmClose>,
@@ -211,6 +223,15 @@ fn active_after_close(active: usize, closed: usize, len: usize) -> usize {
     } else {
         active.min(len - 1)
     }
+}
+
+/// The temporary workspace's return index, kept valid over closing workspace
+/// `closed`: shifted like the active index, and `None` once it names the
+/// temporary workspace, i.e. no permanent one is left to return to.
+/// `projects` is the list without the closed workspace.
+fn return_after_close(ret: Option<usize>, closed: usize, projects: &[Project]) -> Option<usize> {
+    ret.map(|r| active_after_close(r, closed, projects.len()))
+        .filter(|&r| projects.get(r).is_some_and(|p| !p.temporary))
 }
 
 /// Smallest duplicate number (1 = no suffix) not used by a same-named workspace.
@@ -289,6 +310,7 @@ impl Workspace {
         let mut this = Self {
             projects: vec![],
             active: 0,
+            temp_return: None,
             switcher: None,
             new_workspace: None,
             confirm_close: None,
@@ -305,7 +327,7 @@ impl Workspace {
             match load_saved(&path) {
                 Ok(saved) => {
                     for workspace in &saved.workspace {
-                        this.push_project(workspace.path.clone(), Some(workspace.clone()));
+                        this.push_project(workspace.path.clone(), Some(workspace.clone()), false);
                     }
                     this.active = saved.active.min(this.projects.len().saturating_sub(1));
                     this.load_active(window, cx);
@@ -409,7 +431,9 @@ impl Workspace {
     /// Workspaces, tabs and layouts as they are now. Workspaces not opened yet
     /// keep their saved layout untouched.
     fn snapshot(&self, cx: &App) -> Saved {
-        let workspace = self.projects.iter().map(|project| {
+        // The temporary workspace is never saved, so the state reads as it did
+        // before it was spawned: the next start opens where it was left.
+        let workspace = self.projects.iter().filter(|project| !project.temporary).map(|project| {
             if let Some(pending) = &project.pending {
                 return pending.clone();
             }
@@ -428,7 +452,11 @@ impl Workspace {
             });
             SavedWorkspace { path: project.root.clone(), active_tab: project.active, tab: tab.collect() }
         });
-        Saved { active: self.active, workspace: workspace.collect() }
+        let active = match self.projects.get(self.active) {
+            Some(project) if project.temporary => self.temp_return.unwrap_or(0),
+            _ => self.active,
+        };
+        Saved { active, workspace: workspace.collect() }
     }
 
     /// Remember everything for the next start, if anything changed since last time.
@@ -645,6 +673,9 @@ impl Workspace {
     /// desktop unless the container is in plain sight.
     fn attention_changed(&mut self, terminal: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        // TODO remove once the float flicker is diagnosed: proves whether
+        // attention events drive the redraws.
+        eprintln!("helterm-log: attention_changed");
         let Some(attention) = terminal.read(cx).attention else {
             return;
         };
@@ -728,14 +759,24 @@ impl Workspace {
 
     /// Add a workspace for `root` at the end of the list and switch to it.
     fn open_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_temp(); // creating a workspace switches away from the temporary one
         self.remember_focus(window, cx);
-        self.push_project(root, None);
+        self.push_project(root, None, false);
         self.active = self.projects.len() - 1;
         self.open_tab(window, cx);
     }
 
+    /// Remove the open temporary workspace: it dies whenever the user switches
+    /// to another one. It is always the last in the list, so nothing shifts.
+    fn drop_temp(&mut self) {
+        if self.projects.last().is_some_and(|p| p.temporary) {
+            self.projects.pop();
+            self.temp_return = None;
+        }
+    }
+
     /// Add a workspace at the end of the list, with no tabs yet.
-    fn push_project(&mut self, root: PathBuf, pending: Option<SavedWorkspace>) {
+    fn push_project(&mut self, root: PathBuf, pending: Option<SavedWorkspace>, temporary: bool) {
         let base = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -754,10 +795,18 @@ impl Workspace {
             active: 0,
             next_tab_number: 1,
             pending,
+            temporary,
         });
     }
 
     fn activate_project(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Switching away kills the temporary workspace; picking it keeps it.
+        if self.projects.get(self.active).is_some_and(|p| p.temporary)
+            && self.projects.get(ix).is_some_and(|p| !p.temporary)
+        {
+            self.projects.pop(); // the last workspace: `ix` still points right
+            self.temp_return = None;
+        }
         self.remember_focus(window, cx);
         self.active = ix;
         self.load_active(window, cx);
@@ -767,13 +816,22 @@ impl Workspace {
 
     /// Close a workspace, killing its processes. Closing the last one quits.
     fn close_project(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let closing_temp = self.projects.get(ix).is_some_and(|p| p.temporary);
         let was_active = ix == self.active;
         // Dropping the workspace drops its terminals, which kills their processes.
         self.projects.remove(ix);
-        self.active = match self.projects.len() {
-            0 => 0,
-            len => active_after_close(self.active, ix, len),
-        };
+        let len = self.projects.len();
+        if closing_temp {
+            // Back to the workspace that was open before the temporary one.
+            let fallback = len.saturating_sub(1);
+            self.active = self.temp_return.take().unwrap_or(fallback).min(fallback);
+        } else {
+            self.active = match len {
+                0 => 0,
+                _ => active_after_close(self.active, ix, len),
+            };
+            self.temp_return = return_after_close(self.temp_return, ix, &self.projects);
+        }
         if was_active {
             self.load_active(window, cx);
             self.focus_active_tab(window, cx);
@@ -785,6 +843,23 @@ impl Workspace {
         if self.new_workspace.is_none() && self.confirm_close.is_none() {
             self.open_new_workspace_modal(window, cx);
         }
+    }
+
+    /// The temporary workspace (Alt+Shift+T): the home folder as a scratch
+    /// space, killed on the next switch to another workspace and never saved.
+    fn temp_workspace(&mut self, _: &TempWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_workspace.is_some() || self.confirm_close.is_some() {
+            return;
+        }
+        if self.projects.get(self.active).is_some_and(|p| p.temporary) {
+            return; // already in it; at most one exists at a time
+        }
+        self.switcher = None;
+        self.remember_focus(window, cx);
+        self.temp_return = (!self.projects.is_empty()).then_some(self.active);
+        self.push_project(home_dir(), None, true);
+        self.active = self.projects.len() - 1;
+        self.open_tab(window, cx);
     }
 
     fn next_workspace(&mut self, _: &NextWorkspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -1795,7 +1870,7 @@ impl Workspace {
                         (None, _) => self.render_empty_tab(cx),
                         (Some(root), maximized) => {
                             match maximized.and_then(|id| root.find_leaf(id.as_u64())) {
-                                Some(leaf) => self.render_pane(tab, leaf, t, explorer_left),
+                                Some(leaf) => self.render_pane(tab, leaf, t, explorer_left, true),
                                 None => self.render_layout(tab, root, t, explorer_left),
                             }
                         }
@@ -1816,7 +1891,7 @@ impl Workspace {
                                 .shadow_lg()
                                 // Clicks must not fall through to the tiles underneath.
                                 .occlude()
-                                .child(self.render_pane(tab, &floating.terminal, t, explorer_left)),
+                                .child(self.render_pane(tab, &floating.terminal, t, explorer_left, false)),
                         )
                     })
                     .when_some(self.manage.as_ref(), |el, manage| el.child(manage_pill(manage.mode, t))),
@@ -1893,10 +1968,22 @@ impl Workspace {
             )
     }
 
-    fn render_pane(&self, tab: &Tab, terminal: &Entity<TerminalView>, t: UiColors, explorer_left: bool) -> Div {
+    fn render_pane(
+        &self,
+        tab: &Tab,
+        terminal: &Entity<TerminalView>,
+        t: UiColors,
+        explorer_left: bool,
+        cached: bool,
+    ) -> Div {
         // Cached: a pane only redraws when it notifies (or on focus / theme
         // changes, which refresh the whole window), not when a neighbour does.
-        let pane = AnyView::from(terminal.clone()).cached(StyleRefinement::default().flex_1().min_w_0().min_h_0());
+        // The float passes false: replaying recorded paint inside the absolute
+        // overlay is implicated in its flicker, and one pane is cheap to draw.
+        let mut pane = AnyView::from(terminal.clone());
+        if cached {
+            pane = pane.cached(StyleRefinement::default().flex_1().min_w_0().min_h_0());
+        }
         // No gap: the explorer is joined to its editor's edge.
         let mut el = div().relative().flex().flex_1().min_w_0().min_h_0().child(pane);
         if explorer_left {
@@ -1931,7 +2018,7 @@ impl Workspace {
     fn render_layout(&self, tab: &Tab, layout: &Layout<Entity<TerminalView>>, t: UiColors, explorer_left: bool) -> Div {
         let box_ = || div().flex_1().min_w_0().min_h_0().flex().gap(px(PANE_GAP));
         let row = |panes: &[Entity<TerminalView>]| {
-            box_().flex_row().children(panes.iter().map(|p| self.render_pane(tab, p, t, explorer_left)))
+            box_().flex_row().children(panes.iter().map(|p| self.render_pane(tab, p, t, explorer_left, true)))
         };
         let (main, stack) = layout.slots.split_first().expect("layout is never empty");
         if stack.is_empty() {
@@ -1963,6 +2050,23 @@ impl Render for Workspace {
         }
         // Every layout, tab or focus change ends in a redraw: save then, if changed.
         self.save(window, cx);
+        // TODO remove once the float flicker is diagnosed: if these stream
+        // while nothing else logs, frames come from gpui refreshes (mouse /
+        // focus), not from app notifications.
+        {
+            static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let float_showing = self
+                .projects
+                .get(self.active)
+                .and_then(|p| p.tabs.get(p.active))
+                .is_some_and(|t| t.visible_float().is_some());
+            if float_showing && now.saturating_sub(LAST_LOG.swap(now, Ordering::Relaxed)) >= 500 {
+                eprintln!("helterm-log: frame while float visible");
+            }
+        }
         let t = ui(cx);
         div()
             .relative()
@@ -1978,6 +2082,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_manage))
             .on_action(cx.listener(Self::close_workspace))
             .on_action(cx.listener(Self::new_workspace))
+            .on_action(cx.listener(Self::temp_workspace))
             .on_action(cx.listener(Self::next_workspace))
             .on_action(cx.listener(Self::prev_workspace))
             .when(!self.projects.is_empty(), |el| {
@@ -2112,7 +2217,7 @@ fn modal_button(id: &'static str, label: impl Into<SharedString>, primary: bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, load_saved, next_dup, write_saved};
+    use super::{Project, Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, load_saved, next_dup, return_after_close, write_saved};
     use crate::container::{Layout, Slot};
     use std::path::PathBuf;
 
@@ -2188,5 +2293,32 @@ mod tests {
         assert_eq!(active_after_close(3, 3, 3), 2);
         // Closing a tab right of the active one leaves it alone.
         assert_eq!(active_after_close(0, 2, 3), 0);
+    }
+
+    #[test]
+    fn closing_another_workspace_keeps_the_temporary_return_valid() {
+        let project = |temporary| Project {
+            base: String::new(),
+            dup: 1,
+            root: PathBuf::new(),
+            tabs: vec![],
+            active: 0,
+            next_tab_number: 1,
+            pending: None,
+            temporary,
+        };
+        let perm = || project(false);
+        let temp = || project(true);
+        // The list passed in is the one without the closed workspace.
+        // A workspace closed before the return target shifts it left.
+        assert_eq!(return_after_close(Some(1), 0, &[perm(), temp()]), Some(0));
+        // One closed after it leaves it alone.
+        assert_eq!(return_after_close(Some(0), 1, &[perm(), temp()]), Some(0));
+        // Closing the target itself, or the last permanent workspace, leaves
+        // the index naming the temporary one: nowhere to return to.
+        assert_eq!(return_after_close(Some(1), 1, &[perm(), temp()]), None);
+        assert_eq!(return_after_close(Some(0), 0, &[temp()]), None);
+        // Without a target there is nothing to keep valid.
+        assert_eq!(return_after_close(None, 0, &[temp()]), None);
     }
 }

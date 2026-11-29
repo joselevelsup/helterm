@@ -120,6 +120,7 @@ const ACTIONS: &[(&str, &str, fn() -> Box<dyn Action>)] = &[
     ("close_container", "alt-q", || Box::new(CloseContainer)),
     ("close_workspace", "alt-shift-q", || Box::new(CloseWorkspace)),
     ("new_workspace", "alt-shift-n", || Box::new(NewWorkspace)),
+    ("temp_workspace", "alt-shift-t", || Box::new(TempWorkspace)),
     ("next_workspace", "alt-tab", || Box::new(NextWorkspace)),
     ("prev_workspace", "alt-shift-tab", || Box::new(PrevWorkspace)),
     ("toggle_workspaces", "alt-w", || Box::new(ToggleWorkspaces)),

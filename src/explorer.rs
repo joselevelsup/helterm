@@ -192,6 +192,13 @@ pub struct FileExplorer {
     search_task: Option<Task<()>>,
 }
 
+/// Half the rows visible in the panel, for Helix-style ctrl+u/d jumps.
+/// At least 1, so a jump always moves even before the first layout.
+fn half_page(scroll: &ScrollHandle) -> usize {
+    let visible = scroll.bottom_item().saturating_sub(scroll.top_item()) + 1;
+    (visible / 2).max(1)
+}
+
 impl FileExplorer {
     pub fn new(root: PathBuf, editor: Entity<TerminalView>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
@@ -245,10 +252,11 @@ impl FileExplorer {
             let open = self.expanded.contains(&row.path);
             self.set_expanded(ix, !open);
         } else {
+            let line = format!(":open {}", row.path.display());
             let editor = self.editor.read(cx);
-            // shortcut: keystroke injection into hx; breaks if hx is mid-prompt or in
+            // shortcut: keystroke injection into the editor; breaks if it is mid-prompt or in
             // insert mode, switch to a proper channel when needed
-            editor.send_line(&format!(":open {}", row.path.display()));
+            editor.send_line(&line);
             editor.focus_handle(cx).focus(window);
             if self.searching() {
                 self.close_search();
@@ -359,6 +367,10 @@ impl FileExplorer {
                 "n" if ctrl => return self.select(self.selected + 1),
                 "up" => return self.select(self.selected.saturating_sub(1)),
                 "p" if ctrl => return self.select(self.selected.saturating_sub(1)),
+                "d" if ctrl => return self.select(self.selected + half_page(&self.scroll)),
+                "u" if ctrl => {
+                    return self.select(self.selected.saturating_sub(half_page(&self.scroll)))
+                }
                 _ => {}
             }
         }
@@ -404,6 +416,17 @@ impl FileExplorer {
             return;
         }
         let ks = &event.keystroke;
+        if ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+            let half = half_page(&self.scroll);
+            match ks.key.as_str() {
+                "u" => self.select(self.selected.saturating_sub(half)),
+                "d" => self.select(self.selected + half),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
             return;
         }
@@ -768,5 +791,11 @@ mod tests {
             assert_eq!(fzf_filter("zzz", &files).unwrap(), "");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn half_page_is_at_least_one_row() {
+        // No layout yet: the scroll handle knows no rows, but a jump must still move.
+        assert_eq!(half_page(&ScrollHandle::new()), 1);
     }
 }

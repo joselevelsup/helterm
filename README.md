@@ -86,6 +86,10 @@ Needs stable Rust and the X11/Wayland development headers, e.g. on Fedora
 3. Add more containers, open the explorer (`Alt+E` in an editor), add tabs (`Alt+T`), and so on.
    A container closes when its program exits (`exit`, `:q` in Helix) or with
    `Alt+Q`. Close the window to quit.
+4. `Alt+Shift+T` opens a temporary workspace in your home folder: a scratch
+   space that is never saved and is thrown away the moment you switch to
+   another workspace. Closing it, or restarting Helterm after quitting from
+   it, takes you back to the workspace that was open before.
 
 ## Configuration
 
@@ -243,6 +247,7 @@ These are the defaults. The **Config name** column is what to use under
 | Keys | Action | Config name |
 | ---- | ------ | ----------- |
 | `Alt+Shift+N` | New workspace (asks for a folder) | `new_workspace` |
+| `Alt+Shift+T` | Temporary workspace in your home folder, killed on the next switch to another workspace (never saved) | `temp_workspace` |
 | `Alt+Shift+Q` | Close the current workspace, or the one selected in the switcher (asks to confirm) | `close_workspace` |
 | `Alt+Tab` | Next workspace | `next_workspace` |
 | `Alt+Shift+Tab` | Previous workspace | `prev_workspace` |
@@ -363,6 +368,7 @@ These keys are fixed for now.
 | `h` / `←` | Collapse a folder, or jump to its parent |
 | `Enter` / `Space` | Toggle a folder, or open a file in Helix |
 | `g` / `G` | Jump to the top / bottom |
+| `Ctrl+U` / `Ctrl+D` | Jump the selection half a page up / down (in search results too) |
 | `a` | New file (in the selected folder, or next to the selected file; `dir/` or `a/b/c.rs` work too) |
 | `A` | New folder |
 | `r` | Rename |

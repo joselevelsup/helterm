@@ -74,6 +74,7 @@ new_agent = "alt-a"   # runs [agent] command
 close_container = "alt-q"
 close_workspace = "alt-shift-q"
 new_workspace = "alt-shift-n"
+temp_workspace = "alt-shift-t"   # scratch space in ~, gone on the next switch
 next_workspace = "alt-tab"        # COSMIC/GNOME/KDE use Alt+Tab to switch windows;
 prev_workspace = "alt-shift-tab"  # free it there or pick another key here
 toggle_workspaces = "alt-w"       # workspace switcher

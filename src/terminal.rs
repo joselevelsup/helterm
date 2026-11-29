@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
@@ -28,7 +28,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 pub enum TerminalKind {
     /// A plain shell.
     Terminal,
-    /// Helix running in the PTY.
+    /// The configured editor (`[editor]`) running in the PTY.
     Editor,
     /// A command like "lazygit", run through the user's shell.
     Command(String),
@@ -689,9 +689,19 @@ impl TerminalView {
                     last_redraw = std::time::Instant::now();
                 }
                 let fed = this.update(cx, |view, cx| {
+                    // TODO remove once the float flicker is diagnosed: shows
+                    // whether the "idle" program keeps emitting bytes.
+                    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    if now.saturating_sub(LAST_LOG.swap(now, Ordering::Relaxed)) >= 300 {
+                        eprintln!("helterm-log: pty output ({} bytes)", bytes.len());
+                    }
                     let attention = view.attention;
                     view.feed(&bytes);
                     if view.attention != attention {
+                        eprintln!("helterm-log: feed attention -> {:?}", view.attention);
                         cx.emit(AttentionChanged);
                         cx.notify();
                     }
@@ -1379,6 +1389,9 @@ impl Element for TerminalElement {
             view.grid_origin = bounds.origin;
             view.cell_size = size(cell_width, line_height);
             if view.cols != cols || view.rows != rows {
+                // TODO remove once the float flicker is diagnosed: a stream of
+                // these means bounds alternate between frames.
+                eprintln!("helterm-log: grid resize {cols}x{rows}");
                 view.resize(cols, rows);
                 cx.notify();
             }
@@ -1451,10 +1464,10 @@ impl Render for TerminalView {
             None if focused => config.ui.accent,
             None => config.ui.element,
         };
-        // Needs input: a thicker border, taken from the padding so the grid
-        // (and the program's layout) doesn't change size.
-        let border_width = if self.attention == Some(Attention::Input) { 2. } else { 1. };
-        let padding = (config.padding + 1. - border_width).max(0.);
+        // Attention is colour-only: a width bump grows the element 1px
+        // whenever padding < 1, shifting the grid and the program's layout.
+        let border_width = 1.;
+        let padding = config.padding;
         div()
             .flex()
             .flex_1()
