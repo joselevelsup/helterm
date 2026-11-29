@@ -172,8 +172,9 @@ struct ConfirmClose {
 /// next/prev workspace key.
 struct Switcher {
     selected: usize,
-    /// Shown by next/prev workspace: the switch already happened, and it closes
-    /// once the held modifiers are released. Keeps focus on the terminal.
+    /// Shown by next/prev workspace: nothing loads while it's open; the
+    /// selected workspace activates once the held modifiers are released.
+    /// Keeps focus on the terminal.
     peek: bool,
     focus_handle: FocusHandle,
 }
@@ -870,27 +871,29 @@ impl Workspace {
         self.step_workspace(self.projects.len().saturating_sub(1), window, cx);
     }
 
-    /// Next/prev workspace: moves the selection of an open switcher, else switches
-    /// right away and shows the switcher until the held modifiers are released.
+    /// Next/prev workspace: moves the selection of an open switcher, else opens
+    /// one that defers the switch until the held modifiers are released. A key
+    /// bound without modifiers gets no release event, so it switches right away.
     fn step_workspace(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
         let len = self.projects.len();
         if len == 0 || self.new_workspace.is_some() || self.confirm_close.is_some() {
             return;
         }
-        if let Some(switcher) = self.switcher.as_mut().filter(|s| !s.peek) {
+        if let Some(switcher) = self.switcher.as_mut() {
             switcher.selected = (switcher.selected + step) % len;
             cx.notify();
             return;
         }
-        self.activate_project((self.active + step) % len, window, cx);
-        // A key bound without modifiers would have no release to close it.
-        if window.modifiers().modified() {
-            self.switcher = Some(Switcher {
-                selected: self.active,
-                peek: true,
-                focus_handle: cx.focus_handle(),
-            });
+        if !window.modifiers().modified() {
+            self.activate_project((self.active + step) % len, window, cx);
+            return;
         }
+        self.switcher = Some(Switcher {
+            selected: (self.active + step) % len,
+            peek: true,
+            focus_handle: cx.focus_handle(),
+        });
+        cx.notify();
     }
 
     fn toggle_workspaces(&mut self, _: &ToggleWorkspaces, window: &mut Window, cx: &mut Context<Self>) {
@@ -924,10 +927,12 @@ impl Workspace {
 
     fn pick_workspace(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.switcher = None;
-        if ix < self.projects.len() {
+        // The current workspace needs no reload: just close the switcher.
+        if ix < self.projects.len() && ix != self.active {
             self.activate_project(ix, window, cx);
         } else {
             self.focus_active_tab(window, cx);
+            cx.notify();
         }
     }
 
@@ -951,10 +956,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn switcher_modifiers(&mut self, event: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !event.modifiers.modified() && self.switcher.as_ref().is_some_and(|s| s.peek) {
-            self.switcher = None;
-            cx.notify();
+    fn switcher_modifiers(&mut self, event: &ModifiersChangedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !event.modifiers.modified() {
+            // Releasing the held keys commits the selection of a peeking
+            // switcher; other switchers are closed by the keyboard/mouse.
+            let selected = self.switcher.as_ref().filter(|s| s.peek).map(|s| s.selected);
+            if let Some(ix) = selected {
+                self.pick_workspace(ix, window, cx);
+            }
         }
     }
 
