@@ -11,9 +11,10 @@ gpui = "0.2"
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
 async-channel = "2"
-# Both already in the tree via gpui: parsing the config adds nothing new to build.
+# All already in the tree via gpui: parsing the config adds nothing new to build.
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+base64 = "0.22"
 
 [profile.release]
 lto = "thin"

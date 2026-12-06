@@ -196,23 +196,11 @@ own, so the snippets print to `/dev/tty`:
 }
 ```
 
-**OpenCode** (`~/.config/opencode/plugins/helterm.js`):
-
-```js
-import { writeFileSync } from "node:fs"
-
-const signal = (what) => {
-  if (!process.env.HELTERM) return
-  try { writeFileSync("/dev/tty", `\x1b]777;notify;helterm;${what}\x07`) } catch {}
-}
-
-export const Helterm = async () => ({
-  event: async ({ event }) => {
-    if (event.type === "session.idle") signal("done")
-    if (event.type === "permission.asked") signal("input")
-  },
-})
-```
+**OpenCode** needs nothing: it reports its status (OSC 7501) and Helterm
+reads it. Done when the session it shows finishes, "needs you" when that
+session waits on a permission or a question. Other OpenCode windows in the same
+folder report each other's sessions too; Helterm goes by the session in each
+window's title, so one finishing in a background OpenCode tab is missed.
 
 **Codex** (`~/.codex/config.toml`) sends notifications itself; they show as
 "needs you":
@@ -221,7 +209,7 @@ export const Helterm = async () => ({
 [tui]
 notifications = true
 notification_method = "osc9"
-notification_condition = "always"   # Helterm doesn't report focus to programs
+notification_condition = "always"
 ```
 
 **Other agents** (pi, ...): anything that rings the bell or sends OSC 9 works;

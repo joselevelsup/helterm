@@ -134,7 +134,7 @@ struct PtyListener {
 /// Why a container wants the user to look at it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Attention {
-    /// Its agent finished (Helterm's own `done` signal).
+    /// Its agent finished (Helterm's own `done` signal, or OSC 7501 going idle).
     Done,
     /// It needs input: a bell, any other notification, or Helterm's `input` signal.
     Input,
@@ -142,7 +142,8 @@ pub enum Attention {
 
 /// Desktop notifications, which alacritty ignores: OSC 9 (iTerm2's, sent by
 /// Codex and Claude Code) and OSC 777 (urxvt's). Helterm's own signal is
-/// `OSC 777 ; notify ; helterm ; done|input`. Fed byte by byte, so sequences
+/// `OSC 777 ; notify ; helterm ; done|input`; OpenCode's is OSC 7501 agent
+/// status. Fed byte by byte, so sequences
 /// split across reads are seen.
 #[derive(Default)]
 struct NotifyWatch {
@@ -150,9 +151,42 @@ struct NotifyWatch {
     osc: Option<Vec<u8>>,
     /// The last byte was ESC.
     esc: bool,
+    /// The program's window title (OSC 0 / 2).
+    window_title: String,
+    /// OSC 7501 sessions seen working or blocked, by id: their latest title.
+    agent_titles: std::collections::HashMap<String, String>,
 }
 
 impl NotifyWatch {
+    /// OSC 7501 agent status (OpenCode). Every OpenCode window in a folder
+    /// reports every session there (its tabs are shared per folder), so only
+    /// the session this window shows counts: the one in its title.
+    /// shortcut: a session finishing in a background OpenCode tab is missed,
+    /// tell sessions apart some other way if OpenCode ever says which window owns one.
+    fn agent_status(&mut self, fields: &str) -> Option<Attention> {
+        use base64::Engine;
+        let field = |key: &str| fields.split(':').find_map(|f| f.strip_prefix(key)?.strip_prefix('='));
+        // No id: the overall state of all sessions, other windows' included.
+        let id = field("id")?;
+        if let Some(title) = field("title").and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok()) {
+            self.agent_titles.insert(id.to_owned(), String::from_utf8_lossy(&title).into_owned());
+        }
+        let state = field("state")?;
+        let title = match state {
+            // Stopped working and not waiting on anything: done.
+            "clear" => self.agent_titles.remove(id)?,
+            _ => self.agent_titles.get(id)?.clone(),
+        };
+        if !title_shows(&self.window_title, &title) {
+            return None;
+        }
+        match state {
+            "blocked" | "error" => Some(Attention::Input),
+            "clear" | "done" => Some(Attention::Done),
+            _ => None,
+        }
+    }
+
     fn push(&mut self, b: u8) -> Option<Attention> {
         let after_esc = std::mem::replace(&mut self.esc, b == 0x1b);
         let Some(text) = self.osc.as_mut() else {
@@ -163,7 +197,16 @@ impl NotifyWatch {
         };
         // Ends with BEL or ESC \ (any ESC ends it, like in alacritty).
         if b == 0x07 || b == 0x1b {
-            return notify_attention(&self.osc.take().unwrap());
+            let text = self.osc.take().unwrap();
+            let text = String::from_utf8_lossy(&text);
+            if let Some(title) = text.strip_prefix("0;").or_else(|| text.strip_prefix("2;")) {
+                self.window_title = title.to_owned();
+                return None;
+            }
+            if let Some(fields) = text.strip_prefix("7501;") {
+                return self.agent_status(fields);
+            }
+            return notify_attention(&text);
         }
         if text.len() >= 1024 {
             self.osc = None; // too long for a notification: some other OSC
@@ -174,9 +217,20 @@ impl NotifyWatch {
     }
 }
 
+/// OpenCode's window title shows this session: `OC | <title>`, past 40
+/// characters cut to 37 and `…`.
+fn title_shows(window: &str, session: &str) -> bool {
+    let Some(shown) = window.strip_prefix("OC | ") else {
+        return false;
+    };
+    match shown.strip_suffix('…') {
+        Some(cut) => session.starts_with(cut),
+        None => shown == session,
+    }
+}
+
 /// What an OSC's text (without `ESC ]`) asks for, if it is a notification.
-fn notify_attention(text: &[u8]) -> Option<Attention> {
-    let text = String::from_utf8_lossy(text);
+fn notify_attention(text: &str) -> Option<Attention> {
     if let Some(rest) = text.strip_prefix("777;notify;") {
         return Some(match rest {
             "helterm;done" => Attention::Done,
@@ -286,6 +340,8 @@ pub struct TerminalView {
     /// The program asked to hear about light / dark changes (mode 2031).
     theme_reports: bool,
     dark: bool,
+    /// Focus as last reported to the program (mode 1004); programs assume focused.
+    reported_focus: bool,
 }
 
 impl EventEmitter<Exited> for TerminalView {}
@@ -294,6 +350,14 @@ impl EventEmitter<Exited> for TerminalView {}
 pub struct AttentionChanged;
 
 impl EventEmitter<AttentionChanged> for TerminalView {}
+
+/// The focus in/out report to send, if the program wants one and focus changed.
+fn focus_report(mode: TermMode, reported: bool, focused: bool) -> Option<&'static [u8]> {
+    if !mode.contains(TermMode::FOCUS_IN_OUT) || reported == focused {
+        return None;
+    }
+    Some(if focused { b"\x1b[I" } else { b"\x1b[O" })
+}
 
 /// Cell under a position measured from the grid's top-left corner, plus which
 /// half of the cell it is on. Positions outside the grid clamp to its edges.
@@ -620,6 +684,16 @@ impl TerminalView {
             attention: None,
             theme_reports: false,
             dark: cx.global::<Config>().dark,
+            reported_focus: true,
+        }
+    }
+
+    /// Tell the program it gained or lost focus, if it asked (OpenCode's
+    /// notifications only fire when it thinks it is out of sight).
+    pub fn report_focus(&mut self, focused: bool) {
+        if let Some(bytes) = focus_report(*self.term.mode(), self.reported_focus, focused) {
+            self.write(bytes);
+            self.reported_focus = focused;
         }
     }
 
@@ -1596,6 +1670,44 @@ mod tests {
         assert!(seen(&[b"\x1b]0;title\x07\x1b]8;;https://x\x1b\\", b"\x1b]9;4;1;50\x07 9;hi \x07"]).is_empty());
         // An unterminated OSC doesn't swallow the next one.
         assert_eq!(seen(&[b"\x1b]0;tit\x1b]9;hi\x07"]), vec![Input]);
+    }
+
+    #[test]
+    fn follows_only_its_own_opencode_session() {
+        // Recorded from two OpenCode windows in one folder, one of them running
+        // a prompt: both report its session. Titles are base64.
+        let started = "\x1b]7501;state=idle:app=opencode\x1b\\\x1b]0;OpenCode\x07\
+            \x1b]7501;state=working:app=opencode:title=TmV3IHNlc3Npb24=\x1b\\\
+            \x1b]7501;state=working:id=ses_1:app=opencode:title=TmV3IHNlc3Npb24=\x1b\\\
+            \x1b]7501;state=working:id=ses_1:app=opencode:title=R3JlZXRpbmcgcmVxdWVzdA==\x1b\\";
+        let blocked = "\x1b]7501;state=blocked:kind=permission:id=ses_1:app=opencode\x1b\\";
+        let finished = "\x1b]7501;state=clear:id=ses_1\x1b\\\x1b]7501;state=idle:app=opencode\x1b\\";
+        let seen = |watch: &mut NotifyWatch, text: &str| text.bytes().filter_map(|b| watch.push(b)).collect::<Vec<_>>();
+        use Attention::*;
+
+        let mut busy = NotifyWatch::default();
+        assert_eq!(seen(&mut busy, started), vec![]);
+        assert_eq!(seen(&mut busy, "\x1b]0;OC | Greeting request\x07"), vec![]);
+        assert_eq!(seen(&mut busy, blocked), vec![Input]);
+        assert_eq!(seen(&mut busy, finished), vec![Done]);
+        assert_eq!(seen(&mut busy, finished), vec![]);
+
+        let mut idle = NotifyWatch::default();
+        assert_eq!(seen(&mut idle, started), vec![]);
+        assert_eq!(seen(&mut idle, blocked), vec![]);
+        assert_eq!(seen(&mut idle, finished), vec![]);
+
+        assert!(title_shows("OC | A rather long session title that is c…", "A rather long session title that is cut short"));
+        assert!(!title_shows("OpenCode", "OpenCode"));
+    }
+
+    #[test]
+    fn reports_focus_changes_only_when_asked() {
+        let on = TermMode::FOCUS_IN_OUT;
+        assert_eq!(focus_report(on, true, false), Some(&b"\x1b[O"[..]));
+        assert_eq!(focus_report(on, false, true), Some(&b"\x1b[I"[..]));
+        assert_eq!(focus_report(on, true, true), None);
+        assert_eq!(focus_report(TermMode::empty(), true, false), None);
     }
 
     #[test]

@@ -2049,6 +2049,12 @@ impl Render for Workspace {
             self.manage = None;
             self.focus_active_tab(window, cx);
         }
+        // Focus and window activation changes redraw the window, so this sees them all.
+        let active = window.is_window_active();
+        for terminal in self.projects.iter().flat_map(|p| &p.tabs).flat_map(tab_terminals) {
+            let focused = active && terminal.read(cx).focus_handle(cx).is_focused(window);
+            terminal.update(cx, |terminal, _| terminal.report_focus(focused));
+        }
         let title = match self.projects.get(self.active) {
             Some(project) => format!("{} - Helterm", project.name()),
             None => "Helterm".to_owned(),
