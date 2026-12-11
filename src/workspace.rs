@@ -1767,7 +1767,7 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .text_size(px(13.))
-                    .text_color(rgb(t.muted))
+                    .text_color(rgb(t.text))
                     .child(self.title_text()),
             )
             .when(several_tabs, |el| el.child(self.render_tabbar(cx)))
@@ -2255,7 +2255,7 @@ fn window_control_button(id: &'static str, glyph: &'static str, t: UiColors, dan
         .py_1()
         .rounded_sm()
         .text_size(px(13.))
-        .text_color(rgb(t.muted))
+        .text_color(rgb(t.text))
         .hover(move |el| {
             if danger {
                 el.bg(rgb(t.border)).text_color(rgb(t.error))
