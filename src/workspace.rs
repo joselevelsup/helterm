@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    AnyView, App, Context, Div, Entity, EntityId, FocusHandle, Hsla, Focusable, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, PathPromptOptions, Render, SharedString, Stateful, StyleRefinement, WeakEntity, Window, actions, div, hsla,
+    AnyView, App, Context, Decorations, Div, Entity, EntityId, FocusHandle, Hsla, Focusable, KeyDownEvent, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render, SharedString, Stateful, StyleRefinement, WeakEntity, Window, actions, div, hsla,
     WindowAppearance, prelude::*, px, relative, rgb,
 };
 
@@ -202,6 +202,8 @@ pub struct Workspace {
     state_warnings: Vec<String>,
     /// Title last sent to the window manager, to only send changes.
     window_title: String,
+    /// A press on the title bar is waiting for movement to move the window.
+    titlebar_drag: bool,
     /// Focus target of the empty-tab screen, so keybindings work with no containers.
     empty_focus: FocusHandle,
     /// Last state handed to the writer, so it's only written when it changed.
@@ -319,6 +321,7 @@ impl Workspace {
             config_warnings_dismissed: false,
             state_warnings: vec![],
             window_title: String::new(),
+            titlebar_drag: false,
             empty_focus: cx.focus_handle(),
             last_saved: None,
             save_tx: None,
@@ -1722,6 +1725,85 @@ impl Workspace {
             )
     }
 
+    /// The top strip, always present: the tabs (when there are several), a drag
+    /// area for moving the window, and — when the desktop draws no title bar of
+    /// its own, as on GNOME Wayland — the window buttons.
+    fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = ui(cx);
+        let csd = matches!(window.window_decorations(), Decorations::Client { .. });
+        let controls = window.window_controls();
+        let fullscreen = window.is_fullscreen();
+        let several_tabs = self.projects.get(self.active).is_some_and(|p| p.tabs.len() > 1);
+        div()
+            .flex_none()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .px_2()
+            .gap_1()
+            .bg(rgb(t.panel))
+            .border_b_1()
+            .border_color(rgb(t.element))
+            .when(several_tabs, |el| el.child(self.render_tabbar(cx)))
+            .child(
+                div()
+                    .id("titlebar-drag")
+                    .flex_1()
+                    .h_full()
+                    // The window only moves once the mouse does, so a plain
+                    // click stays a click and a double-click can maximize.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, window, _| {
+                            if e.click_count >= 2 {
+                                window.zoom_window();
+                            } else {
+                                this.titlebar_drag = true;
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| this.titlebar_drag = false),
+                    )
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, _| {
+                        if this.titlebar_drag && e.pressed_button.is_some() {
+                            this.titlebar_drag = false;
+                            window.start_window_move();
+                        }
+                    }))
+                    .when(controls.window_menu, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|_, e: &MouseDownEvent, window, _| {
+                                window.show_window_menu(e.position)
+                            }),
+                        )
+                    }),
+            )
+            .when(csd && !fullscreen, |el| el
+                .children(controls.minimize.then(|| {
+                    window_control_button("window-min", "–", t, false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &MouseDownEvent, window, _| window.minimize_window()),
+                    )
+                }))
+                .children(controls.maximize.then(|| {
+                    window_control_button("window-max", "□", t, false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &MouseDownEvent, window, _| window.zoom_window()),
+                    )
+                }))
+                .child(
+                    window_control_button("window-close", "×", t, true).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &MouseDownEvent, window, _| window.remove_window()),
+                    ),
+                ),
+            )
+    }
+
+    /// The tabs and the + button; the title bar places them.
     fn render_tabbar(&self, cx: &mut Context<Self>) -> Div {
         let t = ui(cx);
         let project = self.project();
@@ -1768,14 +1850,9 @@ impl Workspace {
 
         div()
             .flex_none()
-            .h(px(32.))
             .flex()
             .items_center()
-            .px_2()
             .gap_1()
-            .bg(rgb(t.panel))
-            .border_b_1()
-            .border_color(rgb(t.element))
             .children(tabs)
             .child(
                 div()
@@ -1859,8 +1936,6 @@ impl Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            // Tabs stay out of the way until there is more than one.
-            .when(self.project().tabs.len() > 1, |el| el.child(self.render_tabbar(cx)))
             .child(
                 div()
                     .relative()
@@ -2125,6 +2200,7 @@ impl Render for Workspace {
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .child(self.render_titlebar(window, cx))
                     .when(!self.config_warnings_dismissed, |el| el.children(self.render_config_warnings(cx)))
                     .child(match self.projects.is_empty() {
                         true => self.render_no_workspaces(cx),
@@ -2145,6 +2221,26 @@ impl Render for Workspace {
 fn grow(mut el: Div, share: f32) -> Div {
     el.style().flex_grow = Some(share);
     el
+}
+
+/// A window button of the client-side title bar; the caller attaches the action.
+/// `danger` paints the hover red, for the close button.
+fn window_control_button(id: &'static str, glyph: &'static str, t: UiColors, danger: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .text_size(px(13.))
+        .text_color(rgb(t.muted))
+        .hover(move |el| {
+            if danger {
+                el.bg(rgb(t.border)).text_color(rgb(t.error))
+            } else {
+                el.bg(rgb(t.element)).text_color(rgb(t.text))
+            }
+        })
+        .child(glyph)
 }
 
 /// The pill showing which management mode is active and its keys.

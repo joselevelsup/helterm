@@ -5,7 +5,7 @@ mod helix_theme;
 mod terminal;
 mod workspace;
 
-use gpui::{App, AppContext, Application, Bounds, TitlebarOptions, WindowAppearance, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, Application, Bounds, TitlebarOptions, WindowAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size};
 
 use crate::config::Config;
 use crate::workspace::Workspace;
@@ -36,6 +36,11 @@ fn main() {
                     title: Some("Helterm".into()),
                     ..Default::default()
                 }),
+                // GNOME's Wayland never draws system title bars; asking for
+                // client-side ones keeps gpui's decoration report consistent
+                // across GNOME, KDE and X11, so the title bar Helterm draws
+                // is the only one everywhere.
+                window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             },
             |window, cx| {
