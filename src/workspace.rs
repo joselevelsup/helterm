@@ -596,6 +596,14 @@ impl Workspace {
         &self.projects[self.active]
     }
 
+    /// "{workspace} - Helterm", or "Helterm" with no workspace open.
+    fn title_text(&self) -> String {
+        match self.projects.get(self.active) {
+            Some(project) => format!("{} - Helterm", project.name()),
+            None => "Helterm".to_owned(),
+        }
+    }
+
     fn project_mut(&mut self) -> &mut Project {
         &mut self.projects[self.active]
     }
@@ -1725,9 +1733,10 @@ impl Workspace {
             )
     }
 
-    /// The top strip, always present: the tabs (when there are several), a drag
-    /// area for moving the window, and — when the desktop draws no title bar of
-    /// its own, as on GNOME Wayland — the window buttons.
+    /// The top strip, always present: the workspace named in its middle, the
+    /// tabs (when there are several), a drag area for moving the window, and —
+    /// when the desktop draws no title bar of its own, as on GNOME Wayland —
+    /// the window buttons.
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = ui(cx);
         let csd = matches!(window.window_decorations(), Decorations::Client { .. });
@@ -1736,6 +1745,7 @@ impl Workspace {
         let several_tabs = self.projects.get(self.active).is_some_and(|p| p.tabs.len() > 1);
         div()
             .flex_none()
+            .relative()
             .h(px(32.))
             .flex()
             .items_center()
@@ -1744,6 +1754,22 @@ impl Workspace {
             .bg(rgb(t.panel))
             .border_b_1()
             .border_color(rgb(t.element))
+            // Centered over the whole strip; no handlers, so clicks fall
+            // through to the drag area and the tabs underneath.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(rgb(t.muted))
+                    .child(self.title_text()),
+            )
             .when(several_tabs, |el| el.child(self.render_tabbar(cx)))
             .child(
                 div()
@@ -2130,10 +2156,7 @@ impl Render for Workspace {
             let focused = active && terminal.read(cx).focus_handle(cx).is_focused(window);
             terminal.update(cx, |terminal, _| terminal.report_focus(focused));
         }
-        let title = match self.projects.get(self.active) {
-            Some(project) => format!("{} - Helterm", project.name()),
-            None => "Helterm".to_owned(),
-        };
+        let title = self.title_text();
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title;

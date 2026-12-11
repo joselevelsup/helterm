@@ -10,10 +10,10 @@ Helterm is built and used on **Fedora Linux**. It has **not been tested on
 macOS or Windows**, and releases only ship a Linux (x86_64) build.
 
 GNOME's Wayland gives native windows no system title bar, so Helterm draws
-its own: the strip at the top doubles as the title bar — drag its empty
-space to move the window, double-click it to maximize, right-click it for
-the window menu — with the window buttons on the right. KDE and X11 show
-the same strip.
+its own: the strip at the top doubles as the title bar, with the current
+workspace in its middle — drag its empty space to move the window,
+double-click it to maximize, right-click it for the window menu — with the
+window buttons on the right. KDE and X11 show the same strip.
 
 ## Why?
 
