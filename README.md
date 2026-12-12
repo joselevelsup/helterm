@@ -30,7 +30,8 @@ panes are just how the project is laid out.
   (`Alt+W`) that also pops up while you hold the next/previous workspace keys,
   like Zed's tab switcher. The list is saved and reopened on the next start.
   Press `c` in the switcher to put a workspace in a category (e.g. work,
-  personal): the list groups by category, and a blank name takes it out again.
+  personal): pick an existing one, **New category…** to type a name, or
+  **None** to take it out again. The list groups by category.
 - **[Helix](https://helix-editor.com) is first-class**: editor containers open
   Helix in the project, with a file explorer you can toggle next to them to
   open, create, rename and delete files from the keyboard.

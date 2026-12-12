@@ -178,9 +178,16 @@ struct Switcher {
     /// selected workspace activates once the held modifiers are released.
     /// Keeps focus on the terminal.
     peek: bool,
-    /// Typing a category for the selected workspace (`c`).
-    edit: Option<String>,
+    /// Choosing a category for the selected workspace (`c`).
+    edit: Option<CategoryEdit>,
     focus_handle: FocusHandle,
+}
+
+enum CategoryEdit {
+    /// Row of the picker: the existing categories, then "New category…", then "None".
+    Pick(usize),
+    /// Typing the name of a new category.
+    Type(String),
 }
 
 /// State of the "New workspace" modal.
@@ -249,18 +256,23 @@ fn next_dup(taken: &[usize]) -> usize {
 /// Project indices in switcher order: uncategorized first, then each category
 /// in order of first appearance; the temporary workspace stays last.
 fn display_order(projects: &[Project]) -> Vec<usize> {
-    let mut categories: Vec<Option<&str>> = vec![None];
-    for project in projects.iter().filter(|p| !p.temporary) {
-        if !categories.contains(&project.category.as_deref()) {
-            categories.push(project.category.as_deref());
-        }
-    }
-    let mut order: Vec<usize> = categories
-        .into_iter()
+    let groups = std::iter::once(None).chain(categories(projects).into_iter().map(Some));
+    let mut order: Vec<usize> = groups
         .flat_map(|c| (0..projects.len()).filter(move |&i| !projects[i].temporary && projects[i].category.as_deref() == c))
         .collect();
     order.extend((0..projects.len()).filter(|&i| projects[i].temporary));
     order
+}
+
+/// The categories in use, each once, in order of first appearance.
+fn categories(projects: &[Project]) -> Vec<&str> {
+    let mut found: Vec<&str> = vec![];
+    for category in projects.iter().filter_map(|p| p.category.as_deref()) {
+        if !found.contains(&category) {
+            found.push(category);
+        }
+    }
+    found
 }
 
 /// Everything remembered between runs. Older files (only `path`s) still load.
@@ -1000,28 +1012,49 @@ impl Workspace {
     }
 
     fn switcher_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let cats: Vec<String> = categories(&self.projects).into_iter().map(Into::into).collect();
         let Some(switcher) = self.switcher.as_mut().filter(|s| !s.peek) else {
             return;
         };
         let selected = switcher.selected;
         let ks = &event.keystroke;
-        if let Some(input) = switcher.edit.as_mut() {
-            match ks.key.as_str() {
-                "enter" => {
-                    let name = switcher.edit.take().unwrap_or_default();
-                    self.set_category(selected, &name);
-                }
-                "escape" => switcher.edit = None,
-                "backspace" => {
-                    input.pop();
-                }
-                "space" => input.push(' '),
-                _ if !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform) => {
-                    if let Some(text) = ks.key_char.as_deref() {
-                        input.push_str(text);
+        if let Some(edit) = switcher.edit.as_mut() {
+            match edit {
+                CategoryEdit::Pick(pick) => {
+                    let options = cats.len() + 2; // + "New category…" and "None"
+                    match (ks.modifiers.control, ks.key.as_str()) {
+                        (false, "up" | "k") | (true, "p") => *pick = (*pick + options - 1) % options,
+                        (false, "down" | "j") | (true, "n") => *pick = (*pick + 1) % options,
+                        (_, "enter") if *pick == cats.len() => switcher.edit = Some(CategoryEdit::Type(String::new())),
+                        (_, "enter") => {
+                            // Past the categories ("None"), the blank name uncategorizes.
+                            let name = cats.get(*pick).cloned().unwrap_or_default();
+                            switcher.edit = None;
+                            self.set_category(selected, &name);
+                        }
+                        (_, "escape") => switcher.edit = None,
+                        _ => return,
                     }
                 }
-                _ => return,
+                CategoryEdit::Type(input) => match ks.key.as_str() {
+                    "enter" => {
+                        let name = std::mem::take(input);
+                        switcher.edit = None;
+                        self.set_category(selected, &name);
+                    }
+                    // Back to the picker, on "New category…".
+                    "escape" => switcher.edit = (!cats.is_empty()).then_some(CategoryEdit::Pick(cats.len())),
+                    "backspace" => {
+                        input.pop();
+                    }
+                    "space" => input.push(' '),
+                    _ if !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform) => {
+                        if let Some(text) = ks.key_char.as_deref() {
+                            input.push_str(text);
+                        }
+                    }
+                    _ => return,
+                },
             }
             cx.stop_propagation();
             cx.notify();
@@ -1029,7 +1062,12 @@ impl Workspace {
         }
         let up = self.stepped(selected, self.projects.len().max(1) - 1);
         let down = self.stepped(selected, 1);
-        let category = self.projects[selected].category.clone().unwrap_or_default();
+        let current = self.projects[selected].category.as_ref();
+        // Preselect the workspace's category, else "None"; nothing to pick from yet: type one.
+        let edit = match cats.is_empty() {
+            true => CategoryEdit::Type(String::new()),
+            false => CategoryEdit::Pick(current.and_then(|c| cats.iter().position(|x| x == c)).unwrap_or(cats.len() + 1)),
+        };
         // The temporary workspace is never saved, so it can't keep a category.
         let can_categorize = !self.projects[selected].temporary;
         let Some(switcher) = self.switcher.as_mut() else {
@@ -1038,7 +1076,7 @@ impl Workspace {
         match (ks.modifiers.control, ks.key.as_str()) {
             (false, "up" | "k") | (true, "p") => switcher.selected = up,
             (false, "down" | "j") | (true, "n") => switcher.selected = down,
-            (false, "c") if can_categorize => switcher.edit = Some(category),
+            (false, "c") if can_categorize => switcher.edit = Some(edit),
             (_, "enter") => self.pick_workspace(selected, window, cx),
             (_, "escape") => self.close_switcher(window, cx),
             _ => return,
@@ -1708,27 +1746,8 @@ impl Workspace {
                             .overflow_y_scroll()
                             .children(rows),
                     )
-                    .when_some(switcher.edit.clone(), |el, input| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(t.sidebar))
-                                        .child(format!("Category of {}: {input}▏", self.projects[switcher.selected].name())),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(t.muted))
-                                        .child("enter save  ·  leave empty for none  ·  esc cancel"),
-                                ),
-                        )
+                    .when_some(switcher.edit.as_ref(), |el, edit| {
+                        el.child(self.render_category_edit(switcher.selected, edit, t))
                     })
                     .when(!switcher.peek && switcher.edit.is_none(), |el| {
                         el.child(
@@ -1750,6 +1769,39 @@ impl Workspace {
                         )
                     }),
             )
+    }
+
+    /// The switcher's footer while choosing a category for workspace `ix`.
+    fn render_category_edit(&self, ix: usize, edit: &CategoryEdit, t: UiColors) -> Div {
+        let name = self.projects[ix].name();
+        let (title, body, hint) = match edit {
+            CategoryEdit::Pick(pick) => {
+                let labels = categories(&self.projects).into_iter().map(str::to_owned);
+                let labels = labels.chain(["New category…".to_owned(), "None".to_owned()]);
+                let list = div().flex().flex_col().children(labels.enumerate().map(|(i, label)| {
+                    let picked = i == *pick;
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .when(picked, |el| el.bg(rgb(t.element)))
+                        .text_color(rgb(if picked { t.text } else { t.muted }))
+                        .child(label)
+                }));
+                (format!("Move {name} to"), list, "↑↓ select  ·  enter move  ·  esc cancel")
+            }
+            CategoryEdit::Type(input) => {
+                let field = div().px_2().py_1().rounded_sm().bg(rgb(t.sidebar)).child(format!("{input}▏"));
+                (format!("New category for {name}"), field, "enter save  ·  esc back")
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_color(rgb(t.accent)).child(title))
+            .child(body)
+            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(hint))
     }
 
     fn render_new_workspace_modal(&self, modal: &NewWorkspaceModal, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2472,7 +2524,7 @@ fn modal_button(id: &'static str, label: impl Into<SharedString>, primary: bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{Project, Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, display_order, load_saved, next_dup, return_after_close, write_saved};
+    use super::{Project, Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, categories, display_order, load_saved, next_dup, return_after_close, write_saved};
     use crate::container::{Layout, Slot};
     use std::path::PathBuf;
 
@@ -2581,6 +2633,9 @@ mod tests {
         let plain = [project_in(None, false), project_in(None, false), project_in(None, true)];
         assert_eq!(display_order(&plain), vec![0, 1, 2]);
         assert_eq!(display_order(&[]), Vec::<usize>::new());
+        // The picker offers each category once, in the order of the headers.
+        assert_eq!(categories(&projects), vec!["work", "personal"]);
+        assert!(categories(&plain).is_empty());
     }
 
     #[test]
