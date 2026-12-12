@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{
-    AnyView, App, Context, Decorations, Div, Entity, EntityId, FocusHandle, Hsla, Focusable, KeyDownEvent, ModifiersChangedEvent,
+    AnyElement, AnyView, App, Context, Decorations, Div, Entity, EntityId, FocusHandle, Hsla, Focusable, KeyDownEvent, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render, SharedString, Stateful, StyleRefinement, WeakEntity, Window, actions, div, hsla,
     WindowAppearance, prelude::*, px, relative, rgb,
 };
@@ -128,6 +128,8 @@ struct Project {
     /// The temporary workspace (Alt+Shift+T): killed on the next switch to
     /// another workspace, never saved, and always the last in the list.
     temporary: bool,
+    /// Group in the switcher; `None` lists it with the uncategorized ones.
+    category: Option<String>,
 }
 
 impl Project {
@@ -176,6 +178,8 @@ struct Switcher {
     /// selected workspace activates once the held modifiers are released.
     /// Keeps focus on the terminal.
     peek: bool,
+    /// Typing a category for the selected workspace (`c`).
+    edit: Option<String>,
     focus_handle: FocusHandle,
 }
 
@@ -242,6 +246,23 @@ fn next_dup(taken: &[usize]) -> usize {
     (1..).find(|n| !taken.contains(n)).unwrap()
 }
 
+/// Project indices in switcher order: uncategorized first, then each category
+/// in order of first appearance; the temporary workspace stays last.
+fn display_order(projects: &[Project]) -> Vec<usize> {
+    let mut categories: Vec<Option<&str>> = vec![None];
+    for project in projects.iter().filter(|p| !p.temporary) {
+        if !categories.contains(&project.category.as_deref()) {
+            categories.push(project.category.as_deref());
+        }
+    }
+    let mut order: Vec<usize> = categories
+        .into_iter()
+        .flat_map(|c| (0..projects.len()).filter(move |&i| !projects[i].temporary && projects[i].category.as_deref() == c))
+        .collect();
+    order.extend((0..projects.len()).filter(|&i| projects[i].temporary));
+    order
+}
+
 /// Everything remembered between runs. Older files (only `path`s) still load.
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
 struct Saved {
@@ -255,6 +276,8 @@ struct Saved {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 struct SavedWorkspace {
     path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
     #[serde(default)]
     active_tab: usize,
     #[serde(default)]
@@ -454,7 +477,12 @@ impl Workspace {
                 });
                 SavedTab { focus: focus.unwrap_or(0), layout }
             });
-            SavedWorkspace { path: project.root.clone(), active_tab: project.active, tab: tab.collect() }
+            SavedWorkspace {
+                path: project.root.clone(),
+                category: project.category.clone(),
+                active_tab: project.active,
+                tab: tab.collect(),
+            }
         });
         let active = match self.projects.get(self.active) {
             Some(project) if project.temporary => self.temp_return.unwrap_or(0),
@@ -806,6 +834,7 @@ impl Workspace {
             tabs: vec![],
             active: 0,
             next_tab_number: 1,
+            category: pending.as_ref().and_then(|p| p.category.clone()),
             pending,
             temporary,
         });
@@ -890,21 +919,43 @@ impl Workspace {
         if len == 0 || self.new_workspace.is_some() || self.confirm_close.is_some() {
             return;
         }
-        if let Some(switcher) = self.switcher.as_mut() {
-            switcher.selected = (switcher.selected + step) % len;
+        if let Some(selected) = self.switcher.as_ref().map(|s| s.selected) {
+            let next = self.stepped(selected, step);
+            if let Some(switcher) = self.switcher.as_mut() {
+                switcher.selected = next;
+            }
             cx.notify();
             return;
         }
         if !window.modifiers().modified() {
-            self.activate_project((self.active + step) % len, window, cx);
+            self.activate_project(self.stepped(self.active, step), window, cx);
             return;
         }
         self.switcher = Some(Switcher {
-            selected: (self.active + step) % len,
+            selected: self.stepped(self.active, step),
             peek: true,
+            edit: None,
             focus_handle: cx.focus_handle(),
         });
         cx.notify();
+    }
+
+    /// The workspace `step` rows after `from` in switcher order, wrapping around.
+    fn stepped(&self, from: usize, step: usize) -> usize {
+        let order = display_order(&self.projects);
+        let pos = order.iter().position(|&ix| ix == from).unwrap_or(0);
+        order[(pos + step) % order.len()]
+    }
+
+    /// Move a workspace into a category; a blank name makes it uncategorized.
+    fn set_category(&mut self, ix: usize, name: &str) {
+        let category = Some(name.trim().to_owned()).filter(|c| !c.is_empty());
+        let project = &mut self.projects[ix];
+        // Not opened yet: its saved copy is what gets written.
+        if let Some(pending) = project.pending.as_mut() {
+            pending.category = category.clone();
+        }
+        project.category = category;
     }
 
     fn toggle_workspaces(&mut self, _: &ToggleWorkspaces, window: &mut Window, cx: &mut Context<Self>) {
@@ -924,6 +975,7 @@ impl Workspace {
         self.switcher = Some(Switcher {
             selected,
             peek: false,
+            edit: None,
             focus_handle,
         });
         cx.notify();
@@ -951,15 +1003,43 @@ impl Workspace {
         let Some(switcher) = self.switcher.as_mut().filter(|s| !s.peek) else {
             return;
         };
-        let len = self.projects.len().max(1);
+        let selected = switcher.selected;
         let ks = &event.keystroke;
-        match (ks.modifiers.control, ks.key.as_str()) {
-            (false, "up" | "k") | (true, "p") => switcher.selected = (switcher.selected + len - 1) % len,
-            (false, "down" | "j") | (true, "n") => switcher.selected = (switcher.selected + 1) % len,
-            (_, "enter") => {
-                let ix = switcher.selected;
-                self.pick_workspace(ix, window, cx);
+        if let Some(input) = switcher.edit.as_mut() {
+            match ks.key.as_str() {
+                "enter" => {
+                    let name = switcher.edit.take().unwrap_or_default();
+                    self.set_category(selected, &name);
+                }
+                "escape" => switcher.edit = None,
+                "backspace" => {
+                    input.pop();
+                }
+                "space" => input.push(' '),
+                _ if !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform) => {
+                    if let Some(text) = ks.key_char.as_deref() {
+                        input.push_str(text);
+                    }
+                }
+                _ => return,
             }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let up = self.stepped(selected, self.projects.len().max(1) - 1);
+        let down = self.stepped(selected, 1);
+        let category = self.projects[selected].category.clone().unwrap_or_default();
+        // The temporary workspace is never saved, so it can't keep a category.
+        let can_categorize = !self.projects[selected].temporary;
+        let Some(switcher) = self.switcher.as_mut() else {
+            return;
+        };
+        match (ks.modifiers.control, ks.key.as_str()) {
+            (false, "up" | "k") | (true, "p") => switcher.selected = up,
+            (false, "down" | "j") | (true, "n") => switcher.selected = down,
+            (false, "c") if can_categorize => switcher.edit = Some(category),
+            (_, "enter") => self.pick_workspace(selected, window, cx),
             (_, "escape") => self.close_switcher(window, cx),
             _ => return,
         }
@@ -1525,9 +1605,27 @@ impl Workspace {
 
     fn render_switcher(&self, switcher: &Switcher, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = ui(cx);
-        let rows = self.projects.iter().enumerate().map(|(ix, project)| {
+        let order = display_order(&self.projects);
+        let mut rows: Vec<AnyElement> = vec![];
+        for (n, &ix) in order.iter().enumerate() {
+            let project = &self.projects[ix];
+            let prev_category = n.checked_sub(1).and_then(|p| self.projects[order[p]].category.as_deref());
+            if project.category.as_deref() != prev_category {
+                // Only the temporary workspace is uncategorized after a category.
+                let label = project.category.clone().unwrap_or_else(|| "Temporary".to_owned());
+                rows.push(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .pb_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(t.accent))
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
             let selected = ix == switcher.selected;
-            div()
+            let row = div()
                 .id(("workspace", ix))
                 .flex()
                 .items_center()
@@ -1583,11 +1681,12 @@ impl Workspace {
                                 }),
                             ),
                     )
-                })
-        });
+                });
+            rows.push(row.into_any_element());
+        }
         let hint = match cx.global::<Config>().key_label("close_workspace") {
-            Some(key) => format!("↑↓ select  ·  enter open  ·  {key} close  ·  esc"),
-            None => "↑↓ select  ·  enter open  ·  esc".to_owned(),
+            Some(key) => format!("↑↓ select  ·  enter open  ·  c category  ·  {key} close  ·  esc"),
+            None => "↑↓ select  ·  enter open  ·  c category  ·  esc".to_owned(),
         };
         let new_label = match cx.global::<Config>().key_label("new_workspace") {
             Some(key) => format!("+ New workspace  {key}"),
@@ -1609,7 +1708,29 @@ impl Workspace {
                             .overflow_y_scroll()
                             .children(rows),
                     )
-                    .when(!switcher.peek, |el| {
+                    .when_some(switcher.edit.clone(), |el, input| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(rgb(t.sidebar))
+                                        .child(format!("Category of {}: {input}▏", self.projects[switcher.selected].name())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(t.muted))
+                                        .child("enter save  ·  leave empty for none  ·  esc cancel"),
+                                ),
+                        )
+                    })
+                    .when(!switcher.peek && switcher.edit.is_none(), |el| {
                         el.child(
                             div()
                                 .flex()
@@ -2351,7 +2472,7 @@ fn modal_button(id: &'static str, label: impl Into<SharedString>, primary: bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{Project, Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, load_saved, next_dup, return_after_close, write_saved};
+    use super::{Project, Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, display_order, load_saved, next_dup, return_after_close, write_saved};
     use crate::container::{Layout, Slot};
     use std::path::PathBuf;
 
@@ -2377,9 +2498,10 @@ mod tests {
         let saved = Saved {
             active: 1,
             workspace: vec![
-                SavedWorkspace { path: "/home/u/b".into(), active_tab: 0, tab: vec![] },
+                SavedWorkspace { path: "/home/u/b".into(), category: None, active_tab: 0, tab: vec![] },
                 SavedWorkspace {
                     path: "/home/u/a".into(),
+                    category: Some("work".into()),
                     active_tab: 1,
                     tab: vec![
                         SavedTab { focus: 2, layout: Some(layout) },
@@ -2429,9 +2551,8 @@ mod tests {
         assert_eq!(active_after_close(0, 2, 3), 0);
     }
 
-    #[test]
-    fn closing_another_workspace_keeps_the_temporary_return_valid() {
-        let project = |temporary| Project {
+    fn project_in(category: Option<&str>, temporary: bool) -> Project {
+        Project {
             base: String::new(),
             dup: 1,
             root: PathBuf::new(),
@@ -2440,7 +2561,31 @@ mod tests {
             next_tab_number: 1,
             pending: None,
             temporary,
-        };
+            category: category.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn switcher_groups_by_category() {
+        let projects = [
+            project_in(Some("work"), false),
+            project_in(None, false),
+            project_in(Some("personal"), false),
+            project_in(Some("work"), false),
+            project_in(None, false),
+            project_in(None, true),
+        ];
+        // Uncategorized first, categories in order of first appearance, temporary last.
+        assert_eq!(display_order(&projects), vec![1, 4, 0, 3, 2, 5]);
+        // No categories at all: the plain list order, as before.
+        let plain = [project_in(None, false), project_in(None, false), project_in(None, true)];
+        assert_eq!(display_order(&plain), vec![0, 1, 2]);
+        assert_eq!(display_order(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn closing_another_workspace_keeps_the_temporary_return_valid() {
+        let project = |temporary| project_in(None, temporary);
         let perm = || project(false);
         let temp = || project(true);
         // The list passed in is the one without the closed workspace.
