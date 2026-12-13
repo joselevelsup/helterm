@@ -867,6 +867,11 @@ impl TerminalView {
     /// middle pastes the primary selection.
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window);
+        // Taps are focus-only; a two-finger tap (handled in the platform
+        // layer) pops the on-screen keyboard. A mouse click hides it.
+        if !event.touch {
+            window.disable_ime();
+        }
         if let Some(code) = button_code(event.button).filter(|_| self.program_wants_mouse(&event.modifiers)) {
             self.mouse_button = Some(code);
             self.report_mouse(code, true, event.position, &event.modifiers);

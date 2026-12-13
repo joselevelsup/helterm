@@ -25,8 +25,11 @@ strip = true
 opt-level = 3
 
 # local patch of xattr 0.2.3 (ENOATTR const was dropped from libc on linux)
+# local patch of gpui 0.2.2: wl_touch -> emulated mouse events (with a
+# `touch` flag) and app-driven IME enable, for touch screens.
 [patch.crates-io]
 xattr = { path = "vendored/xattr" }
+gpui = { path = "vendored/gpui" }
 # cosmic-text 0.14.2 (gpui's Linux shaper) with the ligature line-break fix from
 # 0.19 backported, so "->", "!=", ... form ligatures like "<-" does.
 cosmic-text = { path = "vendored/cosmic-text" }

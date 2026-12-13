@@ -43,6 +43,9 @@ panes are just how the project is laid out.
   agent (OpenCode, Claude Code, Codex, pi, ...) in the project on `Alt+A`.
 - **Arrange it your way**: management mode to select and resize containers,
   maximize one, scroll back with a Helix-style copy mode.
+- **Touch screens work**: tapping a pane focuses it and acts like a click
+  (in Helix too); a tap pops the on-screen keyboard, a mouse click never
+  does.
 - **A config file** for fonts, colors and every keybinding.
 
 Built in Rust with [GPUI](https://crates.io/crates/gpui) (from the Zed editor)
@@ -377,6 +380,21 @@ These keys are fixed for now.
 In a name prompt, `←` / `→` / `Home` / `End` move the cursor, `Backspace` /
 `Delete` edit around it, `Enter` confirms and `Esc` cancels. Existing files are
 never overwritten.
+
+## Touch screens
+
+On Wayland, a tap acts like a mouse click — it focuses the pane you touched
+and is forwarded to the program when it handles the mouse itself (Helix,
+htop, …); dragging a finger selects text, a double-tap selects a word. A
+**two-finger tap** pops the on-screen keyboard; a mouse click never does,
+and hides it if it was up. This needs a Wayland session (under X11 taps
+already arrive as clicks but the keyboard can't be driven).
+
+Two GNOME quirks to know: it only shows its on-screen keyboard when it wants
+to — in tablet mode, or with *Settings → Accessibility → Typing → Screen
+Keyboard* on. And while the on-screen keyboard is up, the physical keyboard's
+letter keys travel through the input method too; they still reach the
+terminal, but held keys don't auto-repeat until the keyboard is dismissed.
 
 ## Releasing
 
