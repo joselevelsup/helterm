@@ -1656,7 +1656,7 @@ impl Workspace {
                         .px_2()
                         .pt_2()
                         .pb_1()
-                        .text_size(px(11.))
+                        .text_size(px(13.))
                         .text_color(rgb(t.accent))
                         .child(label)
                         .into_any_element(),
@@ -1690,12 +1690,12 @@ impl Workspace {
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(11.))
+                        .text_size(px(13.))
                         .text_color(rgb(t.muted))
                         .child(project.root.display().to_string()),
                 )
                 .when(ix == self.active && !switcher.peek, |el| {
-                    el.child(div().flex_none().text_size(px(11.)).text_color(rgb(t.accent)).child("current"))
+                    el.child(div().flex_none().text_size(px(13.)).text_color(rgb(t.accent)).child("current"))
                 })
                 .when(!switcher.peek, |el| {
                     el.child(
@@ -1722,20 +1722,46 @@ impl Workspace {
                 });
             rows.push(row.into_any_element());
         }
-        let hint = match cx.global::<Config>().key_label("close_workspace") {
-            Some(key) => format!("↑↓ select  ·  enter open  ·  c category  ·  {key} close  ·  esc"),
-            None => "↑↓ select  ·  enter open  ·  c category  ·  esc".to_owned(),
-        };
+        let close_key = cx.global::<Config>().key_label("close_workspace");
+        let keys = [("↑↓".to_owned(), "select"), ("Enter".to_owned(), "open"), ("C".to_owned(), "category")]
+            .into_iter()
+            .chain(close_key.map(|key| (key, "close")))
+            .chain([("Esc".to_owned(), "back")]);
+        // Each key stays whole on one line; only whole hints wrap.
+        let hints = keys.map(|(key, action)| {
+            div()
+                .flex()
+                .gap_1()
+                .whitespace_nowrap()
+                .child(div().text_color(rgb(t.text)).child(key))
+                .child(action)
+        });
         let new_label = match cx.global::<Config>().key_label("new_workspace") {
             Some(key) => format!("+ New workspace  {key}"),
             None => "+ New workspace".to_owned(),
         };
+        if !switcher.peek {
+            // Last in the list, so it stays under the newest workspace.
+            let button = modal_button("switcher-new", new_label, false, t)
+                .mt_2()
+                .w_full()
+                .flex()
+                .justify_center()
+                .whitespace_nowrap()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| this.open_new_workspace_modal(window, cx)),
+                );
+            rows.push(button.into_any_element());
+        }
         modal_overlay("workspace-switcher", &switcher.focus_handle)
             .items_start()
             .pt(px(80.))
             .on_key_down(cx.listener(Self::switcher_key))
             .child(
-                modal_panel("Workspaces", t)
+                modal_panel("Workspaces", 17., t)
+                    .w(px(506.))
+                    .text_size(px(15.))
                     .gap_2()
                     .child(
                         div()
@@ -1744,6 +1770,7 @@ impl Workspace {
                             .flex_col()
                             .max_h(px(400.))
                             .overflow_y_scroll()
+                            .pb_2()
                             .children(rows),
                     )
                     .when_some(switcher.edit.as_ref(), |el, edit| {
@@ -1754,18 +1781,14 @@ impl Workspace {
                             div()
                                 .flex()
                                 .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .text_size(px(11.))
+                                .gap_x_3()
+                                .gap_y_1()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(rgb(t.element))
+                                .text_size(px(13.))
                                 .text_color(rgb(t.muted))
-                                .child(hint)
-                                .child(modal_button("switcher-new", new_label, false, t).whitespace_nowrap().on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                        this.open_new_workspace_modal(window, cx)
-                                    }),
-                                )),
+                                .children(hints),
                         )
                     }),
             )
@@ -1801,7 +1824,7 @@ impl Workspace {
             .gap_1()
             .child(div().text_color(rgb(t.accent)).child(title))
             .child(body)
-            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(hint))
+            .child(div().text_size(px(13.)).text_color(rgb(t.muted)).child(hint))
     }
 
     fn render_new_workspace_modal(&self, modal: &NewWorkspaceModal, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1820,7 +1843,7 @@ impl Workspace {
                 cx.stop_propagation();
             }))
             .child(
-                modal_panel("New workspace", t)
+                modal_panel("New workspace", 15., t)
                     .child(
                         div()
                             .px_2()
@@ -1883,7 +1906,7 @@ impl Workspace {
                 cx.stop_propagation();
             }))
             .child(
-                modal_panel(format!("Close workspace \"{}\"?", project.name()), t)
+                modal_panel(format!("Close workspace \"{}\"?", project.name()), 15., t)
                     .child(div().text_color(rgb(t.text)).child(detail))
                     .child(
                         div()
@@ -2486,7 +2509,7 @@ fn modal_overlay(id: &'static str, focus_handle: &FocusHandle) -> Stateful<Div> 
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 
-fn modal_panel(title: impl Into<SharedString>, t: UiColors) -> Div {
+fn modal_panel(title: impl Into<SharedString>, title_size: f32, t: UiColors) -> Div {
     div()
         .w(px(460.))
         .flex()
@@ -2498,7 +2521,7 @@ fn modal_panel(title: impl Into<SharedString>, t: UiColors) -> Div {
         .border_1()
         .border_color(rgb(t.border))
         .text_size(px(13.))
-        .child(div().text_size(px(15.)).text_color(rgb(t.accent)).child(title.into()))
+        .child(div().text_size(px(title_size)).text_color(rgb(t.accent)).child(title.into()))
 }
 
 /// Dot on a tab or workspace with a container waiting to be looked at.
