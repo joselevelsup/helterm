@@ -130,7 +130,7 @@ struct Project {
     temporary: bool,
     /// Group in the switcher; `None` lists it with the uncategorized ones.
     category: Option<String>,
-    /// Holds several projects in subfolders: editors and agents ask which one to start in.
+    /// Holds several projects in subfolders: terminals, editors and agents ask which one to start in.
     monorepo: bool,
 }
 
@@ -200,7 +200,7 @@ struct NewWorkspaceModal {
     focus_handle: FocusHandle,
 }
 
-/// Which project of a monorepo workspace an editor or agent starts in.
+/// Which project of a monorepo workspace a terminal, editor or agent starts in.
 struct ProjectPicker {
     kind: TerminalKind,
     /// The projects found in subfolders, then the monorepo's own folder.
@@ -1372,14 +1372,19 @@ impl Workspace {
     }
 
     /// Add a container at the bottom of the stack (`side`: right of the focused
-    /// tiled one instead), or as the first one of an empty tab.
+    /// tiled one instead, in its folder), or as the first one of an empty tab.
     fn add_container(&mut self, kind: TerminalKind, side: bool, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = self.focused_id(window, cx).filter(|id| self.is_tiled(*id));
         if self.tab().root.is_some() && anchor.is_none() {
             return; // e.g. the floating terminal is focused
         }
-        let cwd = self.project().root.clone();
-        self.place_container(kind, cwd, anchor.filter(|_| side), window, cx);
+        let beside = anchor.filter(|_| side);
+        // A split opens where its neighbour runs, e.g. in a monorepo's project.
+        let cwd = match beside.and_then(|id| self.find_container(id)) {
+            Some(neighbour) => neighbour.read(cx).cwd.clone(),
+            None => self.project().root.clone(),
+        };
+        self.place_container(kind, cwd, beside, window, cx);
     }
 
     /// Start a container in `cwd`: right of `beside`, else at the bottom of the
@@ -1398,7 +1403,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// An editor or agent: in a monorepo workspace, first ask which project it starts in.
+    /// A terminal, editor or agent: in a monorepo workspace, first ask which project it starts in.
     fn start_in_project(&mut self, kind: TerminalKind, window: &mut Window, cx: &mut Context<Self>) {
         if !self.project().monorepo {
             self.add_container(kind, false, window, cx);
@@ -1456,7 +1461,7 @@ impl Workspace {
     }
 
     fn new_terminal_action(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_container(TerminalKind::Terminal, false, window, cx);
+        self.start_in_project(TerminalKind::Terminal, window, cx);
     }
 
     fn split_side(&mut self, _: &SplitSide, window: &mut Window, cx: &mut Context<Self>) {
@@ -2051,6 +2056,7 @@ impl Workspace {
         let t = ui(cx);
         let what = match picker.kind {
             TerminalKind::Editor => "editor",
+            TerminalKind::Terminal => "terminal",
             _ => "agent",
         };
         let last = picker.folders.len() - 1;
@@ -2456,7 +2462,7 @@ impl Workspace {
                     .child(modal_button("start-terminal", with_key("Terminal", "new_terminal"), false, t).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                            this.add_container(TerminalKind::Terminal, false, window, cx)
+                            this.start_in_project(TerminalKind::Terminal, window, cx)
                         }),
                     ))
                     .child(modal_button("start-editor", with_key("Editor", "new_editor"), false, t).on_mouse_down(

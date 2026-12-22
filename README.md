@@ -33,10 +33,11 @@ panes are just how the project is laid out.
   personal): pick an existing one, **New category…** to type a name, or
   **None** to take it out again. The list groups by category.
 - **Monorepos**: tick **Monorepo** when creating a workspace (or press `m` on
-  it in the switcher). Editors and agents then ask which project to start in:
-  any direct subfolder with a `.git`, `package.json`, `Cargo.toml`, `go.mod`,
-  `gleam.toml`, `pyproject.toml` (and a few more) marker, or the whole
-  monorepo. The editor's file explorer shows just that project.
+  it in the switcher). Terminals, editors and agents then ask which project to
+  start in: any direct subfolder with a `.git`, `package.json`, `Cargo.toml`,
+  `go.mod`, `gleam.toml`, `pyproject.toml` (and a few more) marker, or the
+  whole monorepo. The editor's file explorer shows just that project, and a
+  side split opens in the same folder as the pane it splits.
 - **[Helix](https://helix-editor.com) is first-class**: editor containers open
   Helix in the project, with a file explorer you can toggle next to them to
   open, create, rename and delete files from the keyboard.
