@@ -32,6 +32,11 @@ panes are just how the project is laid out.
   Press `c` in the switcher to put a workspace in a category (e.g. work,
   personal): pick an existing one, **New category…** to type a name, or
   **None** to take it out again. The list groups by category.
+- **Monorepos**: tick **Monorepo** when creating a workspace (or press `m` on
+  it in the switcher). Editors and agents then ask which project to start in:
+  any direct subfolder with a `.git`, `package.json`, `Cargo.toml`, `go.mod`,
+  `gleam.toml`, `pyproject.toml` (and a few more) marker, or the whole
+  monorepo. The editor's file explorer shows just that project.
 - **[Helix](https://helix-editor.com) is first-class**: editor containers open
   Helix in the project, with a file explorer you can toggle next to them to
   open, create, rename and delete files from the keyboard.
@@ -250,7 +255,7 @@ These are the defaults. The **Config name** column is what to use under
 | `Alt+Shift+Q` | Close the current workspace, or the one selected in the switcher (asks to confirm) | `close_workspace` |
 | `Alt+Tab` | Next workspace | `next_workspace` |
 | `Alt+Shift+Tab` | Previous workspace | `prev_workspace` |
-| `Alt+W` | Workspace switcher (↑/↓ or j/k, Enter, `c` category, Esc) | `toggle_workspaces` |
+| `Alt+W` | Workspace switcher (↑/↓ or j/k, Enter, `c` category, `m` monorepo, Esc) | `toggle_workspaces` |
 
 > COSMIC, GNOME and KDE use `Alt+Tab` / `Alt+Shift+Tab` to switch windows, so
 > Helterm never sees them there. Free them in your desktop's keyboard

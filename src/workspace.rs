@@ -130,6 +130,8 @@ struct Project {
     temporary: bool,
     /// Group in the switcher; `None` lists it with the uncategorized ones.
     category: Option<String>,
+    /// Holds several projects in subfolders: editors and agents ask which one to start in.
+    monorepo: bool,
 }
 
 impl Project {
@@ -193,8 +195,37 @@ enum CategoryEdit {
 /// State of the "New workspace" modal.
 struct NewWorkspaceModal {
     folder: Option<PathBuf>,
+    monorepo: bool,
     error: Option<String>,
     focus_handle: FocusHandle,
+}
+
+/// Which project of a monorepo workspace an editor or agent starts in.
+struct ProjectPicker {
+    kind: TerminalKind,
+    /// The projects found in subfolders, then the monorepo's own folder.
+    folders: Vec<PathBuf>,
+    selected: usize,
+    focus_handle: FocusHandle,
+}
+
+/// A subfolder holding one of these is a project of a monorepo.
+const PROJECT_MARKERS: &[&str] = &[
+    ".git", "package.json", "Cargo.toml", "go.mod", "gleam.toml", "pyproject.toml", "mix.exs",
+    "composer.json", "deno.json", "Gemfile", "pom.xml", "build.gradle", "CMakeLists.txt",
+];
+
+/// The projects directly inside `root` (one level deep only), sorted by path.
+fn sub_projects(root: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return vec![];
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && PROJECT_MARKERS.iter().any(|m| p.join(m).exists()))
+        .collect();
+    found.sort();
+    found
 }
 
 pub struct Workspace {
@@ -206,6 +237,7 @@ pub struct Workspace {
     switcher: Option<Switcher>,
     new_workspace: Option<NewWorkspaceModal>,
     confirm_close: Option<ConfirmClose>,
+    project_picker: Option<ProjectPicker>,
     manage: Option<Manage>,
     /// The user closed the problems banner.
     config_warnings_dismissed: bool,
@@ -290,6 +322,8 @@ struct SavedWorkspace {
     path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     category: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    monorepo: bool,
     #[serde(default)]
     active_tab: usize,
     #[serde(default)]
@@ -316,6 +350,9 @@ struct SavedPane {
     /// Restarted with the `[agent] command` configured at the time.
     #[serde(default)]
     agent: bool,
+    /// Started in a monorepo's project instead of the workspace's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<PathBuf>,
 }
 
 /// The saved state; a missing file means a first start.
@@ -352,6 +389,7 @@ impl Workspace {
             switcher: None,
             new_workspace: None,
             confirm_close: None,
+            project_picker: None,
             manage: None,
             config_warnings_dismissed: false,
             state_warnings: vec![],
@@ -484,6 +522,7 @@ impl Workspace {
                         editor: pane.read(cx).kind == TerminalKind::Editor,
                         explorer: tab.explorers.contains_key(&pane.entity_id()),
                         agent: matches!(pane.read(cx).kind, TerminalKind::Agent(_)),
+                        cwd: Some(pane.read(cx).cwd.clone()).filter(|cwd| *cwd != project.root),
                     })
                 });
                 let focus = tab.root.as_ref().and_then(|root| {
@@ -494,6 +533,7 @@ impl Workspace {
             SavedWorkspace {
                 path: project.root.clone(),
                 category: project.category.clone(),
+                monorepo: project.monorepo,
                 active_tab: project.active,
                 tab: tab.collect(),
             }
@@ -574,7 +614,8 @@ impl Workspace {
                         Some(command) => TerminalKind::Agent(command),
                         None => TerminalKind::Terminal,
                     };
-                    let terminal = self.new_terminal(kind, false, window, cx);
+                    let cwd = pane.cwd.clone().unwrap_or_else(|| saved.path.clone());
+                    let terminal = self.new_terminal(kind, cwd, false, window, cx);
                     if pane.editor && pane.explorer {
                         with_explorer.push(terminal.clone());
                     }
@@ -638,6 +679,11 @@ impl Workspace {
         &self.projects[self.active]
     }
 
+    /// A dialog holds focus: other dialogs and the switcher stay closed.
+    fn modal_open(&self) -> bool {
+        self.new_workspace.is_some() || self.confirm_close.is_some() || self.project_picker.is_some()
+    }
+
     /// "{workspace} - Helterm", or "Helterm" with no workspace open.
     fn title_text(&self) -> String {
         match self.projects.get(self.active) {
@@ -695,16 +741,18 @@ impl Workspace {
         self.tab().root.as_ref().is_some_and(|root| root.contains(id.as_u64()))
     }
 
-    /// A terminal in the active workspace's folder. Its program runs right away
-    /// unless `start` is false (see `start_one_by_one`).
+    /// A terminal in `cwd`, or the active workspace's folder if `cwd` is gone.
+    /// Its program runs right away unless `start` is false (see `start_one_by_one`).
     fn new_terminal(
         &self,
         kind: TerminalKind,
+        cwd: PathBuf,
         start: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
-        let cwd = self.project().root.clone();
+        // A program can't start in a missing folder (e.g. a deleted monorepo project).
+        let cwd = if cwd.is_dir() { cwd } else { self.project().root.clone() };
         let terminal = cx.new(|cx| {
             let mut view = TerminalView::new(kind, cwd, cx);
             if start {
@@ -771,7 +819,8 @@ impl Workspace {
     }
 
     fn new_explorer(&self, editor: Entity<TerminalView>, cx: &mut Context<Self>) -> Entity<FileExplorer> {
-        let root = self.project().root.clone();
+        // The editor's folder: a monorepo's project shows only that project.
+        let root = editor.read(cx).cwd.clone();
         cx.new(|cx| FileExplorer::new(root, editor, cx))
     }
 
@@ -812,11 +861,12 @@ impl Workspace {
     // Workspaces ---------------------------------------------------------------
 
     /// Add a workspace for `root` at the end of the list and switch to it.
-    fn open_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_project(&mut self, root: PathBuf, monorepo: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_temp(); // creating a workspace switches away from the temporary one
         self.remember_focus(window, cx);
         self.push_project(root, None, false);
         self.active = self.projects.len() - 1;
+        self.project_mut().monorepo = monorepo;
         self.open_tab(window, cx);
     }
 
@@ -849,6 +899,7 @@ impl Workspace {
             active: 0,
             next_tab_number: 1,
             category: pending.as_ref().and_then(|p| p.category.clone()),
+            monorepo: pending.as_ref().is_some_and(|p| p.monorepo),
             pending,
             temporary,
         });
@@ -895,7 +946,7 @@ impl Workspace {
     }
 
     fn new_workspace(&mut self, _: &NewWorkspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.new_workspace.is_none() && self.confirm_close.is_none() {
+        if !self.modal_open() {
             self.open_new_workspace_modal(window, cx);
         }
     }
@@ -903,7 +954,7 @@ impl Workspace {
     /// The temporary workspace (Alt+Shift+T): the home folder as a scratch
     /// space, killed on the next switch to another workspace and never saved.
     fn temp_workspace(&mut self, _: &TempWorkspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.new_workspace.is_some() || self.confirm_close.is_some() {
+        if self.modal_open() {
             return;
         }
         if self.projects.get(self.active).is_some_and(|p| p.temporary) {
@@ -930,7 +981,7 @@ impl Workspace {
     /// bound without modifiers gets no release event, so it switches right away.
     fn step_workspace(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
         let len = self.projects.len();
-        if len == 0 || self.new_workspace.is_some() || self.confirm_close.is_some() {
+        if len == 0 || self.modal_open() {
             return;
         }
         if let Some(selected) = self.switcher.as_ref().map(|s| s.selected) {
@@ -977,7 +1028,7 @@ impl Workspace {
             self.close_switcher(window, cx);
             return;
         }
-        if self.projects.is_empty() || self.new_workspace.is_some() || self.confirm_close.is_some() {
+        if self.projects.is_empty() || self.modal_open() {
             return;
         }
         self.open_switcher(self.active, window, cx);
@@ -1079,6 +1130,14 @@ impl Workspace {
             (false, "up" | "k") | (true, "p") => switcher.selected = up,
             (false, "down" | "j") | (true, "n") => switcher.selected = down,
             (false, "c") if can_categorize => switcher.edit = Some(edit),
+            (false, "m") if can_categorize => {
+                let project = &mut self.projects[selected];
+                project.monorepo = !project.monorepo;
+                // Not opened yet: its saved copy is what gets written.
+                if let Some(pending) = project.pending.as_mut() {
+                    pending.monorepo = project.monorepo;
+                }
+            }
             (_, "enter") => self.pick_workspace(selected, window, cx),
             (_, "escape") => self.close_switcher(window, cx),
             _ => return,
@@ -1099,7 +1158,7 @@ impl Workspace {
     }
 
     fn close_workspace(&mut self, _: &CloseWorkspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.projects.is_empty() || self.new_workspace.is_some() || self.confirm_close.is_some() {
+        if self.projects.is_empty() || self.modal_open() {
             return;
         }
         // From the Alt+W switcher it closes the selected workspace, not the current one.
@@ -1137,6 +1196,7 @@ impl Workspace {
         focus_handle.focus(window);
         self.new_workspace = Some(NewWorkspaceModal {
             folder: None,
+            monorepo: false,
             error: None,
             focus_handle,
         });
@@ -1174,7 +1234,14 @@ impl Workspace {
         let Some(modal) = self.new_workspace.take() else {
             return;
         };
-        self.open_project(modal.folder.unwrap_or_else(home_dir), window, cx);
+        self.open_project(modal.folder.unwrap_or_else(home_dir), modal.monorepo, window, cx);
+    }
+
+    fn toggle_new_monorepo(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.new_workspace.as_mut() {
+            modal.monorepo = !modal.monorepo;
+            cx.notify();
+        }
     }
 
     fn cancel_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1311,16 +1378,80 @@ impl Workspace {
         if self.tab().root.is_some() && anchor.is_none() {
             return; // e.g. the floating terminal is focused
         }
-        let container = self.new_terminal(kind, true, window, cx);
+        let cwd = self.project().root.clone();
+        self.place_container(kind, cwd, anchor.filter(|_| side), window, cx);
+    }
+
+    /// Start a container in `cwd`: right of `beside`, else at the bottom of the
+    /// stack, or as the first one of an empty tab.
+    fn place_container(&mut self, kind: TerminalKind, cwd: PathBuf, beside: Option<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
+        let container = self.new_terminal(kind, cwd, true, window, cx);
         let tab = self.tab_mut();
         // The new container would be hidden behind a maximized one.
         tab.maximized = None;
-        match (tab.root.as_mut(), anchor) {
-            (Some(root), Some(id)) if side => root.split_side(id.as_u64(), container.clone()),
-            (Some(root), _) => root.push(container.clone()),
+        match (tab.root.as_mut(), beside) {
+            (Some(root), Some(id)) => root.split_side(id.as_u64(), container.clone()),
+            (Some(root), None) => root.push(container.clone()),
             (None, _) => tab.root = Some(Layout::new(container.clone())),
         }
         container.read(cx).focus_handle(cx).focus(window);
+        cx.notify();
+    }
+
+    /// An editor or agent: in a monorepo workspace, first ask which project it starts in.
+    fn start_in_project(&mut self, kind: TerminalKind, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.project().monorepo {
+            self.add_container(kind, false, window, cx);
+            return;
+        }
+        if self.modal_open() {
+            return;
+        }
+        if self.tab().root.is_some() && self.focused_id(window, cx).filter(|id| self.is_tiled(*id)).is_none() {
+            return; // same rule as add_container: e.g. the floating terminal is focused
+        }
+        self.switcher = None;
+        self.remember_focus(window, cx);
+        let root = self.project().root.clone();
+        let mut folders = sub_projects(&root);
+        folders.push(root);
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window);
+        self.project_picker = Some(ProjectPicker { kind, folders, selected: 0, focus_handle });
+        cx.notify();
+    }
+
+    fn pick_project(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.project_picker.take() else {
+            return;
+        };
+        match picker.folders.into_iter().nth(ix) {
+            Some(cwd) => self.place_container(picker.kind, cwd, None, window, cx),
+            None => self.focus_active_tab(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn project_picker_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.project_picker.as_mut() else {
+            return;
+        };
+        let len = picker.folders.len();
+        let ks = &event.keystroke;
+        match (ks.modifiers.control, ks.key.as_str()) {
+            (false, "up" | "k") | (true, "p") => picker.selected = (picker.selected + len - 1) % len,
+            (false, "down" | "j") | (true, "n") => picker.selected = (picker.selected + 1) % len,
+            (_, "enter") => {
+                let selected = picker.selected;
+                self.pick_project(selected, window, cx);
+            }
+            (_, "escape") => {
+                self.project_picker = None;
+                self.focus_active_tab(window, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -1333,7 +1464,7 @@ impl Workspace {
     }
 
     fn new_editor(&mut self, _: &NewEditor, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_container(TerminalKind::Editor, false, window, cx);
+        self.start_in_project(TerminalKind::Editor, window, cx);
     }
 
     fn new_agent(&mut self, _: &NewAgent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1343,7 +1474,7 @@ impl Workspace {
     /// A container running `[agent] command`, or a warning if there is none.
     fn start_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match cx.global::<Config>().agent_command.clone() {
-            Some(command) => self.add_container(TerminalKind::Agent(command), false, window, cx),
+            Some(command) => self.start_in_project(TerminalKind::Agent(command), window, cx),
             None => {
                 let warning = "no coding agent set: add [agent] command = \"opencode\" (or claude, codex, ...) to the config".to_owned();
                 if !self.state_warnings.contains(&warning) {
@@ -1380,7 +1511,7 @@ impl Workspace {
             self.exit_manage(window, cx);
             return;
         }
-        if self.projects.is_empty() || self.new_workspace.is_some() || self.confirm_close.is_some() {
+        if self.projects.is_empty() || self.modal_open() {
             return;
         }
         self.switcher = None;
@@ -1521,7 +1652,8 @@ impl Workspace {
                         TerminalKind::Command(command.command.clone())
                     }
                 };
-                let terminal = self.new_terminal(kind, true, window, cx);
+                let cwd = self.project().root.clone();
+                let terminal = self.new_terminal(kind, cwd, true, window, cx);
                 let tab = self.tab_mut();
                 tab.floats.push(Floating {
                     terminal,
@@ -1696,6 +1828,9 @@ impl Workspace {
                         .text_color(rgb(t.muted))
                         .child(project.root.display().to_string()),
                 )
+                .when(project.monorepo, |el| {
+                    el.child(div().flex_none().text_size(px(13.)).text_color(rgb(t.muted)).child("monorepo"))
+                })
                 .when(ix == self.active && !switcher.peek, |el| {
                     el.child(div().flex_none().text_size(px(13.)).text_color(rgb(t.accent)).child("current"))
                 })
@@ -1725,7 +1860,7 @@ impl Workspace {
             rows.push(row.into_any_element());
         }
         let close_key = cx.global::<Config>().key_label("close_workspace");
-        let keys = [("↑↓".to_owned(), "select"), ("Enter".to_owned(), "open"), ("C".to_owned(), "category")]
+        let keys = [("↑↓".to_owned(), "select"), ("Enter".to_owned(), "open"), ("C".to_owned(), "category"), ("M".to_owned(), "monorepo")]
             .into_iter()
             .chain(close_key.map(|key| (key, "close")))
             .chain([("Esc".to_owned(), "back")]);
@@ -1840,6 +1975,7 @@ impl Workspace {
                 match event.keystroke.key.as_str() {
                     "enter" => this.confirm_new_workspace(window, cx),
                     "escape" => this.cancel_new_workspace(window, cx),
+                    "m" => this.toggle_new_monorepo(cx),
                     _ => return,
                 }
                 cx.stop_propagation();
@@ -1854,6 +1990,32 @@ impl Workspace {
                             .bg(rgb(t.sidebar))
                             .text_color(rgb(if modal.folder.is_some() { t.text } else { t.muted }))
                             .child(folder),
+                    )
+                    .child(
+                        div()
+                            .id("modal-monorepo")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_color(rgb(if modal.monorepo { t.text } else { t.muted }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(14.))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(if modal.monorepo { t.accent } else { t.border }))
+                                    .when(modal.monorepo, |el| el.bg(rgb(t.accent)).text_color(rgb(t.sidebar)).child("✓")),
+                            )
+                            .child("Monorepo: projects live in subfolders")
+                            .child(div().text_color(rgb(t.muted)).child("M"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| this.toggle_new_monorepo(cx)),
+                            ),
                     )
                     .when_some(modal.error.clone(), |el, error| {
                         el.child(div().text_color(rgb(t.error)).child(error))
@@ -1882,6 +2044,40 @@ impl Workspace {
                                 }),
                             )),
                     ),
+            )
+    }
+
+    fn render_project_picker(&self, picker: &ProjectPicker, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = ui(cx);
+        let what = match picker.kind {
+            TerminalKind::Editor => "editor",
+            _ => "agent",
+        };
+        let last = picker.folders.len() - 1;
+        let rows = picker.folders.iter().enumerate().map(|(ix, folder)| {
+            let selected = ix == picker.selected;
+            let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let label = if ix == last { format!("{name} (whole monorepo)") } else { name };
+            div()
+                .id(("project", ix))
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .when(selected, |el| el.bg(rgb(t.element)))
+                .hover(|el| el.bg(rgb(t.element)))
+                .text_color(rgb(if selected { t.text } else { t.muted }))
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| this.pick_project(ix, window, cx)),
+                )
+        });
+        modal_overlay("project-picker", &picker.focus_handle)
+            .on_key_down(cx.listener(Self::project_picker_key))
+            .child(
+                modal_panel(format!("Open {what} in"), 15., t)
+                    .child(div().id("project-list").flex().flex_col().max_h(px(400.)).overflow_y_scroll().children(rows))
+                    .child(div().text_color(rgb(t.muted)).child("↑↓ select  ·  enter open  ·  esc cancel")),
             )
     }
 
@@ -2266,7 +2462,7 @@ impl Workspace {
                     .child(modal_button("start-editor", with_key("Editor", "new_editor"), false, t).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                            this.add_container(TerminalKind::Editor, false, window, cx)
+                            this.start_in_project(TerminalKind::Editor, window, cx)
                         }),
                     ))
                     .child(modal_button("start-agent", with_key("Agent", "new_agent"), false, t).on_mouse_down(
@@ -2435,6 +2631,9 @@ impl Render for Workspace {
             .when_some(self.confirm_close.as_ref(), |el, modal| {
                 el.child(self.render_confirm_close(modal, cx))
             })
+            .when_some(self.project_picker.as_ref(), |el, picker| {
+                el.child(self.render_project_picker(picker, cx))
+            })
     }
 }
 
@@ -2549,12 +2748,12 @@ fn modal_button(id: &'static str, label: impl Into<SharedString>, primary: bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{Project, Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, categories, display_order, load_saved, next_dup, return_after_close, write_saved};
+    use super::{Project, Saved, SavedPane, SavedTab, SavedWorkspace, active_after_close, categories, display_order, load_saved, next_dup, return_after_close, sub_projects, write_saved};
     use crate::container::{Layout, Slot};
     use std::path::PathBuf;
 
     fn pane(editor: bool, explorer: bool) -> SavedPane {
-        SavedPane { editor, explorer, agent: false }
+        SavedPane { editor, explorer, agent: false, cwd: None }
     }
 
     #[test]
@@ -2568,17 +2767,18 @@ mod tests {
             main_ratio: 0.65,
             slots: vec![
                 Slot { panes: vec![pane(true, true), pane(false, false)], weight: 1. },
-                Slot { panes: vec![SavedPane { editor: false, explorer: false, agent: true }], weight: 0.3 },
+                Slot { panes: vec![SavedPane { editor: false, explorer: false, agent: true, cwd: Some("/home/u/a/api".into()) }], weight: 0.3 },
                 Slot { panes: vec![pane(true, false)], weight: 1. },
             ],
         };
         let saved = Saved {
             active: 1,
             workspace: vec![
-                SavedWorkspace { path: "/home/u/b".into(), category: None, active_tab: 0, tab: vec![] },
+                SavedWorkspace { path: "/home/u/b".into(), category: None, monorepo: false, active_tab: 0, tab: vec![] },
                 SavedWorkspace {
                     path: "/home/u/a".into(),
                     category: Some("work".into()),
+                    monorepo: true,
                     active_tab: 1,
                     tab: vec![
                         SavedTab { focus: 2, layout: Some(layout) },
@@ -2603,7 +2803,24 @@ mod tests {
         assert_eq!(saved.active, 0);
         let paths: Vec<PathBuf> = saved.workspace.iter().map(|w| w.path.clone()).collect();
         assert_eq!(paths, vec![PathBuf::from("/home/u/b"), PathBuf::from("/home/u")]);
-        assert!(saved.workspace.iter().all(|w| w.tab.is_empty() && w.active_tab == 0));
+        assert!(saved.workspace.iter().all(|w| w.tab.is_empty() && w.active_tab == 0 && !w.monorepo));
+        let pane: SavedPane = toml::from_str("editor = true").unwrap();
+        assert_eq!(pane.cwd, None);
+    }
+
+    #[test]
+    fn monorepo_projects_are_marked_subfolders_one_level_deep() {
+        let root = std::env::temp_dir().join(format!("helterm_mono_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, marker) in [("web", "package.json"), ("api", "gleam.toml"), ("docs", "README.md"), ("libs/deep", "Cargo.toml")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(marker), "").unwrap();
+        }
+        std::fs::create_dir_all(root.join("cli/.git")).unwrap();
+        // docs has no marker; libs/deep is two levels down.
+        assert_eq!(sub_projects(&root), vec![root.join("api"), root.join("cli"), root.join("web")]);
+        assert!(sub_projects(&root.join("missing")).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2639,6 +2856,7 @@ mod tests {
             pending: None,
             temporary,
             category: category.map(Into::into),
+            monorepo: false,
         }
     }
 

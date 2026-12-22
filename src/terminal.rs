@@ -303,6 +303,8 @@ impl EventListener for PtyListener {
 
 pub struct TerminalView {
     pub kind: TerminalKind,
+    /// Folder the program started in: a monorepo's project, or the workspace's folder.
+    pub cwd: PathBuf,
     /// A file explorer is attached: square off that side to join it.
     pub explorer_open: bool,
     focus_handle: FocusHandle,
@@ -658,6 +660,7 @@ impl TerminalView {
 
         Self {
             kind,
+            cwd,
             explorer_open: false,
             focus_handle: cx.focus_handle(),
             term,
