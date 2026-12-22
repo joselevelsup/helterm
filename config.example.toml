@@ -13,6 +13,12 @@ padding = 6 # space between a container's border and its contents (0 to 64)
 [explorer]
 side = "right" # or "left": which side of its editor the file explorer opens on
 
+[editor]
+# The editor that editor containers (new_editor, Alt+O) run, through your
+# shell in the workspace folder. Any command with arguments works, e.g.
+# "hx", "nvim", "vim .". Defaults to "hx".
+# command = "nvim"
+
 [agent]
 # The coding agent that agent containers (new_agent, Alt+A) run, through your
 # shell in the workspace folder. Any command with arguments works, e.g.
@@ -20,9 +26,10 @@ side = "right" # or "left": which side of its editor the file explorer opens on
 # command = "opencode"
 
 [colors]
-# Take the colors of the theme set in Helix's config.toml, following its
-# light / dark themes with the desktop. Colors you set below still win.
-use_helix_theme = false
+# Take the colors of the theme your editor (above) uses: Helix's theme files,
+# or Neovim asked headlessly. Follows its light / dark theme with the desktop.
+# Colors you set below still win.
+use_editor_theme = false
 
 # Colors are "#rrggbb". These are the defaults: uncomment to change one.
 # App chrome: tabs, explorer, dialogs.

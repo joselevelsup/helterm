@@ -1,21 +1,12 @@
 //! Reads the Helix theme named in Helix's config.toml and turns it into
-//! Helterm colors (`use_helix_theme = true`).
+//! Helterm colors (`[colors] use_editor_theme` with Helix as the editor).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
-/// A color for a Helterm slot: ("ui" | "terminal", slot name, 0xrrggbb).
-pub type Color = (&'static str, &'static str, u32);
-
-#[derive(Default)]
-pub struct HelixTheme {
-    pub colors: Vec<Color>,
-    /// Helix's config plus every theme file read, to notice edits.
-    pub files: Vec<PathBuf>,
-    pub warnings: Vec<String>,
-}
+use crate::editor_theme::{Color, Theme};
 
 /// `$XDG_CONFIG_HOME/helix`, else `~/.config/helix`, like Helix itself.
 fn config_dir() -> Option<PathBuf> {
@@ -25,12 +16,12 @@ fn config_dir() -> Option<PathBuf> {
 
 /// Load the theme Helix uses in `dark` (or light) mode. No theme set, or one
 /// of Helix's built-in ones, means no colors: Helterm keeps its own.
-pub fn load(dark: bool) -> HelixTheme {
+pub fn load(dark: bool) -> Theme {
     let Some(dir) = config_dir() else {
-        return HelixTheme::default();
+        return Theme::default();
     };
     let config_path = dir.join("config.toml");
-    let mut theme = HelixTheme {
+    let mut theme = Theme {
         files: vec![config_path.clone()],
         ..Default::default()
     };

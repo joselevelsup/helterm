@@ -1,7 +1,9 @@
 mod config;
 mod container;
+mod editor_theme;
 mod explorer;
 mod helix_theme;
+mod nvim_theme;
 mod terminal;
 mod workspace;
 
@@ -18,8 +20,8 @@ fn main() {
     Application::new().run(|cx: &mut App| {
         let mut config = Config::load();
         config.dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
-        if config.use_helix_theme {
-            config.apply_helix_theme(helix_theme::load(config.dark));
+        if config.use_editor_theme {
+            config.apply_editor_theme(editor_theme::load(config.dark, &config.editor_command));
         }
         for warning in &config.warnings {
             eprintln!("helterm config: {warning}");

@@ -159,18 +159,20 @@ pub struct Config {
     pub floating_commands: Vec<FloatingCommand>,
     /// What agent containers run (`[agent] command`).
     pub agent_command: Option<String>,
+    /// What editor containers run (`[editor] command`), default "hx".
+    pub editor_command: String,
     /// Problems found while loading, shown to the user.
     pub warnings: Vec<String>,
-    /// Take colors from the Helix theme (`[colors] use_helix_theme`).
-    pub use_helix_theme: bool,
-    /// The desktop is in dark mode: picks Helix's dark or light theme, and is
-    /// what Helterm tells programs asking (mode 2031).
+    /// Take colors from the configured editor's theme (`[colors] use_editor_theme`).
+    pub use_editor_theme: bool,
+    /// The desktop is in dark mode: picks the editor's dark or light theme, and
+    /// is what Helterm tells programs asking (mode 2031).
     pub dark: bool,
-    /// Your `[colors]` entries, applied over the Helix theme.
+    /// Your `[colors]` entries, applied over the editor theme.
     user_colors: Vec<(&'static str, String, u32)>,
-    /// Problems loading the Helix theme; replaced on every reload.
+    /// Problems loading the editor theme; replaced on every reload.
     pub theme_warnings: Vec<String>,
-    /// Files the Helix theme came from, watched for edits.
+    /// Files the editor theme came from, watched for edits.
     pub theme_files: Vec<PathBuf>,
 }
 
@@ -191,8 +193,9 @@ impl Default for Config {
                 .collect(),
             floating_commands: vec![],
             agent_command: None,
+            editor_command: "hx".into(),
             warnings: vec![],
-            use_helix_theme: false,
+            use_editor_theme: false,
             dark: true,
             user_colors: vec![],
             theme_warnings: vec![],
@@ -219,11 +222,18 @@ struct File {
     keybindings: HashMap<String, Keys>,
     floating_commands: Vec<FloatingCommandFile>,
     agent: AgentFile,
+    editor: EditorFile,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct AgentFile {
+    command: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct EditorFile {
     command: Option<String>,
 }
 
@@ -274,6 +284,8 @@ struct ExplorerFile {
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct ColorsFile {
+    use_editor_theme: bool,
+    /// Old name for `use_editor_theme`, still accepted.
     use_helix_theme: bool,
     ui: HashMap<String, String>,
     terminal: HashMap<String, String>,
@@ -413,8 +425,13 @@ impl Config {
         }
 
         config.agent_command = file.agent.command.filter(|c| !c.trim().is_empty());
+        config.editor_command = file
+            .editor
+            .command
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| "hx".to_string());
 
-        config.use_helix_theme = file.colors.use_helix_theme;
+        config.use_editor_theme = file.colors.use_editor_theme || file.colors.use_helix_theme;
         for (section, colors) in [("ui", &file.colors.ui), ("terminal", &file.colors.terminal)] {
             for (name, value) in colors {
                 let slot = match section {
@@ -509,8 +526,8 @@ impl Config {
         }
     }
 
-    /// Colors from scratch: defaults, then the Helix theme, then your `[colors]`.
-    pub fn themed(&self, theme: &crate::helix_theme::HelixTheme) -> (UiColors, TermColors) {
+    /// Colors from scratch: defaults, then the editor theme, then your `[colors]`.
+    pub fn themed(&self, theme: &crate::editor_theme::Theme) -> (UiColors, TermColors) {
         let (mut ui, mut terminal) = (UiColors::default(), TermColors::default());
         let user = self.user_colors.iter().map(|(section, name, color)| (*section, name.as_str(), *color));
         for (section, name, color) in theme.colors.iter().copied().chain(user) {
@@ -525,10 +542,25 @@ impl Config {
         (ui, terminal)
     }
 
-    pub fn apply_helix_theme(&mut self, theme: crate::helix_theme::HelixTheme) {
+    pub fn apply_editor_theme(&mut self, theme: crate::editor_theme::Theme) {
         (self.ui, self.terminal) = self.themed(&theme);
         self.theme_warnings = theme.warnings;
         self.theme_files = theme.files;
+    }
+
+    /// Ex command that opens a file in the configured editor: Helix takes
+    /// `:open`, vim-family (`vim`/`vi`/`nvim`/`neovim`) takes `:edit`.
+    pub fn editor_open_command(&self) -> &'static str {
+        let program = self.editor_command.split_whitespace().next().unwrap_or("");
+        let name = std::path::Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(program);
+        if matches!(name, "vim" | "vi" | "nvim" | "neovim" | "gvim") {
+            ":edit"
+        } else {
+            ":open"
+        }
     }
 
     pub fn bindings(&self) -> Vec<KeyBinding> {
@@ -602,6 +634,9 @@ mod tests {
             [agent]
             command = "opencode --continue"
 
+            [editor]
+            command = "nvim"
+
             [colors.ui]
             accent = "#7aa2f7"
 
@@ -619,7 +654,10 @@ mod tests {
         assert_eq!(config.padding, 10.);
         assert!(config.explorer_left);
         assert_eq!(config.agent_command.as_deref(), Some("opencode --continue"));
+        assert_eq!(config.editor_command, "nvim");
         assert_eq!(Config::parse("[agent]\ncommand = \" \"").agent_command, None);
+        assert_eq!(Config::parse("[editor]\ncommand = \" \"").editor_command, "hx");
+        assert_eq!(Config::default().editor_command, "hx");
         assert_eq!(config.ui.accent, 0x7aa2f7);
         assert_eq!(config.ui.text, UiColors::default().text);
         assert_eq!(config.terminal.ansi[9], 0xff0000);
@@ -628,6 +666,17 @@ mod tests {
         assert_eq!(config.keys["close_container"], vec!["alt-q"]);
         assert_eq!(config.key_label("new_terminal").as_deref(), Some("Ctrl+K Ctrl+L"));
         assert_eq!(config.key_label("toggle_floating"), None);
+    }
+
+    #[test]
+    fn editor_open_command_matches_editor() {
+        let open = |command: &str| Config::parse(&format!("[editor]\ncommand = \"{command}\"")).editor_open_command();
+        assert_eq!(open("hx"), ":open");
+        assert_eq!(open("helix"), ":open");
+        assert_eq!(open("nvim"), ":edit");
+        assert_eq!(open("neovim"), ":edit");
+        assert_eq!(open("vim"), ":edit");
+        assert_eq!(open("/usr/bin/nvim --clean"), ":edit");
     }
 
     #[test]
@@ -803,11 +852,11 @@ mod tests {
     }
 
     #[test]
-    fn your_colors_beat_the_helix_theme() {
-        let mut config = Config::parse("[colors]\nuse_helix_theme = true\n[colors.ui]\naccent = \"#000001\"");
+    fn your_colors_beat_the_editor_theme() {
+        let mut config = Config::parse("[colors]\nuse_editor_theme = true\n[colors.ui]\naccent = \"#000001\"");
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
-        assert!(config.use_helix_theme);
-        config.apply_helix_theme(crate::helix_theme::HelixTheme {
+        assert!(config.use_editor_theme);
+        config.apply_editor_theme(crate::editor_theme::Theme {
             colors: vec![("ui", "accent", 0x000002), ("ui", "text", 0x000003), ("terminal", "red", 0x000004)],
             ..Default::default()
         });
@@ -815,9 +864,15 @@ mod tests {
         assert_eq!(config.ui.text, 0x000003);
         assert_eq!(config.terminal.ansi[1], 0x000004);
         // Switching to a theme without those colors goes back to the defaults.
-        config.apply_helix_theme(Default::default());
+        config.apply_editor_theme(Default::default());
         assert_eq!(config.ui.text, UiColors::default().text);
         assert_eq!(config.ui.accent, 0x000001);
+    }
+
+    #[test]
+    fn old_use_helix_theme_name_still_works() {
+        assert!(Config::parse("[colors]\nuse_helix_theme = true").use_editor_theme);
+        assert!(!Config::parse("").use_editor_theme);
     }
 
     #[test]

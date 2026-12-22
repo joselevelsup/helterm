@@ -620,7 +620,7 @@ impl TerminalView {
             cmd
         };
         let mut cmd = match &kind {
-            TerminalKind::Editor => through_shell("hx"),
+            TerminalKind::Editor => through_shell(&cx.global::<Config>().editor_command),
             TerminalKind::Terminal => CommandBuilder::new_default_prog(),
             TerminalKind::Command(command) | TerminalKind::Agent(command) => through_shell(command),
         };

@@ -400,7 +400,7 @@ impl Workspace {
             }
         })
         .detach();
-        if cx.global::<Config>().use_helix_theme {
+        if cx.global::<Config>().use_editor_theme {
             Self::watch_theme_files(cx);
         }
         this
@@ -437,14 +437,16 @@ impl Workspace {
         .detach();
     }
 
-    /// Read the Helix theme off the UI thread, then apply it if anything changed.
+    /// Read the configured editor's theme off the UI thread, then apply it if
+    /// anything changed.
     fn reload_theme(&mut self, cx: &mut Context<Self>) {
         let config = cx.global::<Config>();
-        if !config.use_helix_theme {
+        if !config.use_editor_theme {
             return;
         }
         let dark = config.dark;
-        let load = cx.background_executor().spawn(async move { crate::helix_theme::load(dark) });
+        let editor = config.editor_command.clone();
+        let load = cx.background_executor().spawn(async move { crate::editor_theme::load(dark, &editor) });
         cx.spawn(async move |this, cx| {
             let theme = load.await;
             this.update(cx, |this, cx| {
@@ -459,7 +461,7 @@ impl Workspace {
                 if new_warnings && !theme.warnings.is_empty() {
                     this.config_warnings_dismissed = false;
                 }
-                cx.update_global::<Config, _>(|config, _| config.apply_helix_theme(theme));
+                cx.update_global::<Config, _>(|config, _| config.apply_editor_theme(theme));
                 cx.refresh_windows();
             })
             .ok();

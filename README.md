@@ -66,9 +66,10 @@ It shows up in your app launcher as **Helterm**.
 
 **Requirements:** x86_64 Linux with glibc 2.35 or newer (Fedora, Arch, Ubuntu
 22.04+, Debian 12+, ...) and a Vulkan-capable GPU driver. Editor containers
-need Helix (`hx`) on your `PATH`; plain terminals work without it. Editors
-start through your shell (`$SHELL -l -i -c hx`) in the workspace folder, so
-tools from mise, asdf, nvm, ... (and the LSPs they provide) are found.
+run your `[editor] command` (Helix, `hx`, by default); plain terminals work
+without either. Editors start through your shell (`$SHELL -l -i -c <command>`)
+in the workspace folder, so tools from mise, asdf, nvm, ... (and the LSPs
+they provide) are found.
 
 ### From source
 
@@ -124,11 +125,12 @@ size = 15
 [explorer]
 side = "left"
 
-# Use the colors of the theme set in Helix's config.toml (default false). It
-# follows Helix's [theme] light / dark themes with your desktop's mode, and
-# updates when you change the theme. Colors set below still win over it.
+# Use the colors of the theme your configured editor uses (default false):
+# Helix's theme files, or Neovim asked headlessly. It follows the light / dark
+# themes with your desktop's mode, and updates when you change the theme.
+# Colors set below still win over it.
 [colors]
-use_helix_theme = true
+use_editor_theme = true
 
 # App chrome: tabs, explorer, dialogs. Colors are "#rrggbb".
 # background, panel, sidebar, element, border, text, muted, accent, error, warning, success
@@ -398,7 +400,9 @@ the same archive in `dist/`.
 | `src/container.rs` | The main-stack layout |
 | `src/explorer.rs` | File explorer and its file operations |
 | `src/config.rs` | Config file: defaults, parsing with warnings, rebindable actions |
-| `src/helix_theme.rs` | Reads the Helix theme (`use_helix_theme`) and maps it to Helterm colors |
+| `src/editor_theme.rs` | Picks the theme reader for `[editor] command` (`use_editor_theme`) |
+| `src/helix_theme.rs` | Reads Helix's theme files and maps them to Helterm colors |
+| `src/nvim_theme.rs` | Asks Neovim for its highlights and maps them to Helterm colors |
 | `packaging/` | Launcher, icon, install script (`./install.sh` links to it), release-archive script |
 
 ## License

@@ -252,7 +252,7 @@ impl FileExplorer {
             let open = self.expanded.contains(&row.path);
             self.set_expanded(ix, !open);
         } else {
-            let line = format!(":open {}", row.path.display());
+            let line = format!("{} {}", cx.global::<Config>().editor_open_command(), row.path.display());
             let editor = self.editor.read(cx);
             // shortcut: keystroke injection into the editor; breaks if it is mid-prompt or in
             // insert mode, switch to a proper channel when needed
